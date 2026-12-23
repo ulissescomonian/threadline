@@ -125,6 +125,59 @@ actor CodexStdioAppServer: CodexAppServerProviding {
     }
 }
 
+/// Identifies a message without building its content.
+private struct JSONRPCHeader: Decodable {
+    let id: Int?
+    let method: String?
+}
+
+/// Splits the output of the child process into lines. Each byte is searched
+/// once, however many chunks a large response arrives in.
+struct JSONRPCLineSplitter {
+    enum Output: Equatable {
+        case line(Data)
+        case oversized
+    }
+
+    let maximumMessageBytes: Int
+    private var buffer = Data()
+    private var searchedByteCount = 0
+    private var isDiscarding = false
+
+    init(maximumMessageBytes: Int) {
+        self.maximumMessageBytes = maximumMessageBytes
+    }
+
+    mutating func append(_ data: Data) -> [Output] {
+        buffer.append(data)
+        var output: [Output] = []
+        var lineStart = buffer.startIndex
+        var searchStart = buffer.startIndex + searchedByteCount
+        while let newline = buffer[searchStart...].firstIndex(of: 0x0A) {
+            if isDiscarding {
+                // The remainder of a message that was already reported.
+                isDiscarding = false
+            } else if newline - lineStart > maximumMessageBytes {
+                output.append(.oversized)
+            } else if newline > lineStart {
+                output.append(.line(Data(buffer[lineStart..<newline])))
+            }
+            lineStart = newline + 1
+            searchStart = lineStart
+        }
+        buffer = Data(buffer[lineStart...])
+        if isDiscarding {
+            buffer.removeAll()
+        } else if buffer.count > maximumMessageBytes {
+            buffer.removeAll()
+            isDiscarding = true
+            output.append(.oversized)
+        }
+        searchedByteCount = buffer.count
+        return output
+    }
+}
+
 private struct JSONRPCResponse: Decodable {
     struct Failure: Decodable {
         let code: Int
@@ -142,13 +195,13 @@ private final class JSONRPCStdioSession: CodexAppServerRPCSession, @unchecked Se
     private let output: FileHandle
     private let errorOutput: FileHandle
     private let condition = NSCondition()
-    private var messages: [Data] = []
-    private var readBuffer = Data()
+    /// Touched only by the serial queue that delivers the child's output.
+    private var splitter = JSONRPCLineSplitter(maximumMessageBytes: 8 * 1_024 * 1_024)
+    private var awaitedID: Int?
+    private var awaitedResponse: Data?
     private var nextID = 1
     private var isClosed = false
-    private var discardingOversizedMessage = false
     private var oversizedResponseDetected = false
-    private let maximumMessageBytes = 8 * 1_024 * 1_024
 
     init(executableURL: URL) throws {
         let process = Process()
@@ -184,7 +237,15 @@ private final class JSONRPCStdioSession: CodexAppServerRPCSession, @unchecked Se
     func request(method: String, params: JSONValue, timeout: TimeInterval) throws -> JSONValue {
         let id: Int = condition.withLock {
             defer { nextID += 1 }
+            awaitedID = nextID
+            awaitedResponse = nil
             return nextID
+        }
+        defer {
+            condition.withLock {
+                awaitedID = nil
+                awaitedResponse = nil
+            }
         }
         try send(.object([
             "method": .string(method),
@@ -201,16 +262,7 @@ private final class JSONRPCStdioSession: CodexAppServerRPCSession, @unchecked Se
             if responseWasOversized {
                 throw ProviderKitError.malformedResponse("codex app-server response exceeded the safe 8 MB limit")
             }
-            let candidates: [Data] = condition.withLock {
-                let matching = messages.filter { data in
-                    (try? JSONDecoder().decode(JSONRPCResponse.self, from: data).id) == id
-                }
-                if !matching.isEmpty {
-                    messages.removeAll { matching.contains($0) }
-                }
-                return matching
-            }
-            if let data = candidates.first {
+            if let data = condition.withLock({ awaitedResponse }) {
                 let response = try JSONDecoder().decode(JSONRPCResponse.self, from: data)
                 if let failure = response.error {
                     throw ProviderKitError.malformedResponse("JSON-RPC \(failure.code): \(failure.message)")
@@ -222,9 +274,11 @@ private final class JSONRPCStdioSession: CodexAppServerRPCSession, @unchecked Se
             }
             let remaining = deadline.timeIntervalSinceNow
             guard remaining > 0 else { throw ProviderKitError.processTimedOut("codex app-server") }
-            condition.lock()
-            condition.wait(until: Date().addingTimeInterval(min(remaining, 0.2)))
-            condition.unlock()
+            condition.withLock {
+                // A response that arrived since the check above must not wait.
+                guard awaitedResponse == nil, !oversizedResponseDetected else { return }
+                condition.wait(until: Date().addingTimeInterval(min(remaining, 0.2)))
+            }
         }
     }
 
@@ -254,37 +308,25 @@ private final class JSONRPCStdioSession: CodexAppServerRPCSession, @unchecked Se
             condition.broadcast()
             return
         }
-        condition.withLock {
-            readBuffer.append(data)
-            if discardingOversizedMessage {
-                if let newline = readBuffer.firstIndex(of: 0x0A) {
-                    readBuffer.removeFirst(readBuffer.distance(from: readBuffer.startIndex, to: newline) + 1)
-                    discardingOversizedMessage = false
-                } else {
-                    readBuffer.removeAll(keepingCapacity: true)
-                    return
-                }
-            }
-            while let newline = readBuffer.firstIndex(of: 0x0A) {
-                let count = readBuffer.distance(from: readBuffer.startIndex, to: newline)
-                if count > maximumMessageBytes {
-                    readBuffer.removeFirst(count + 1)
+        for output in splitter.append(data) {
+            switch output {
+            case .oversized:
+                condition.withLock {
                     oversizedResponseDetected = true
-                    continue
+                    condition.broadcast()
                 }
-                let line = Data(readBuffer.prefix(count))
-                readBuffer.removeFirst(count + 1)
-                if !line.isEmpty { messages.append(line) }
+            case .line(let line):
+                // Notifications, server requests, and answers to requests that
+                // already timed out are dropped here. Keeping them made every
+                // later request decode all of them again.
+                guard let header = try? JSONDecoder().decode(JSONRPCHeader.self, from: line),
+                      let id = header.id, header.method == nil else { continue }
+                condition.withLock {
+                    guard id == awaitedID else { return }
+                    awaitedResponse = line
+                    condition.broadcast()
+                }
             }
-            if readBuffer.count > maximumMessageBytes {
-                readBuffer.removeAll(keepingCapacity: true)
-                discardingOversizedMessage = true
-                oversizedResponseDetected = true
-            }
-            if messages.count > 1_024 {
-                messages.removeFirst(messages.count - 1_024)
-            }
-            condition.broadcast()
         }
     }
 }
