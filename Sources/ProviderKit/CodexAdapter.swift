@@ -79,7 +79,11 @@ public struct CodexAdapter: ProviderAdapter, Sendable {
         if scope.allowAppServer, let appServer {
             let threads: [CodexAppServerThread]?
             do {
-                threads = try await appServer.fetchThreads(since: since)
+                // One session, one source. The app-server omits part of what a
+                // rollout file records, so alternating between them rewrote and
+                // republished whole conversations without any new message. It
+                // only supplies the sessions that have no rollout file.
+                threads = try await appServer.fetchThreads(since: since, excluding: rolloutSessionIDs())
             } catch {
                 if error is CancellationError { throw error }
                 threads = nil
@@ -138,6 +142,15 @@ public struct CodexAdapter: ProviderAdapter, Sendable {
             maximumOutputBytes: 4_096
         ) else { return nil }
         return String(decoding: result.standardOutput, as: UTF8.self).providerTrimmed.nilIfEmpty
+    }
+
+    /// Session identifiers named by the rollout files on disk, whatever their
+    /// age: `rollout-<timestamp>-<session UUID>.jsonl`.
+    private func rolloutSessionIDs() -> Set<String> {
+        Set(rolloutFiles(since: nil, changedPaths: nil).compactMap { file in
+            let suffix = String(file.url.deletingPathExtension().lastPathComponent.suffix(36))
+            return UUID(uuidString: suffix) == nil ? nil : suffix.lowercased()
+        })
     }
 
     private func rolloutFiles(since: Date?, changedPaths: [URL]?) -> [ProviderFiles.FileMetadata] {

@@ -284,6 +284,78 @@ import Testing
     }
 }
 
+@Test func codexReadsASessionWithARolloutFileOnlyFromThatFile() async throws {
+    try await withTemporaryDirectory { root in
+        let sessionDirectory = root.appendingPathComponent(".codex/sessions/2026/01/01", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionDirectory, withIntermediateDirectories: true)
+        let onDisk = "019b1c2d-0000-7000-8000-00000000000a"
+        let remoteOnly = "019b1c2d-0000-7000-8000-00000000000b"
+        let rollout = sessionDirectory.appendingPathComponent("rollout-2026-01-01T10-00-00-\(onDisk).jsonl")
+        try writeCodexRollout(to: rollout, sessionID: onDisk, userText: "complete user", assistantText: "complete answer")
+        let adapter = CodexAdapter(
+            environment: ProviderEnvironment(homeDirectory: root, environment: [:]),
+            deviceID: "test-device",
+            processRunner: FixtureProcessRunner(),
+            executableURL: URL(fileURLWithPath: "/fixture/codex"),
+            appServer: FixtureCodexAppServer(threads: [
+                codexAppServerThread(id: onDisk, userText: "partial user", assistantText: "partial answer"),
+                codexAppServerThread(id: remoteOnly, userText: "remote user", assistantText: "remote answer"),
+            ])
+        )
+
+        let full = Dictionary(uniqueKeysWithValues: try await adapter.fetchConversations(since: nil).map {
+            ($0.summary.providerSessionID, $0)
+        })
+        #expect(full.count == 2)
+        #expect(full[onDisk]?.sourceSchemaVersion == "codex-rollout-jsonl-v3")
+        #expect(full[remoteOnly]?.sourceSchemaVersion == "codex-app-server-v3")
+
+        // A file older than the cursor still owns its session: the partial copy
+        // must not replace it on the next launch.
+        let later = try await adapter.fetchConversations(since: Date().addingTimeInterval(3_600))
+        #expect(!later.contains { $0.summary.providerSessionID == onDisk })
+    }
+}
+
+@Test func partialCodexCopyNeverReplacesAnImportedRollout() async throws {
+    try await withTemporaryDirectory { root in
+        let store = try SQLiteConversationStore(
+            databaseURL: root.appendingPathComponent("Threadline.sqlite"),
+            deviceID: "test-device",
+            envelopeCodec: PlaintextEnvelopeCodec(),
+            queuesForSync: true
+        )
+        try await store.migrate()
+        func conversation(_ schema: String, _ texts: [String]) -> ProviderConversation {
+            let date = Date(timeIntervalSince1970: 1_790_000_000)
+            return ProviderConversation(
+                summary: ConversationSummary(
+                    id: "codex:session", provider: .codex, providerSessionID: "session", title: "Title",
+                    createdAt: date, updatedAt: date, originDeviceID: "test-device", messageCount: texts.count
+                ),
+                events: texts.enumerated().map { index, text in
+                    ConversationEvent(
+                        id: "\(schema)-\(index)", conversationID: "codex:session", sequence: Int64(index),
+                        timestamp: date, kind: .assistantMessage, role: .assistant, text: text, metadata: [:],
+                        contentHash: "", sourceDeviceID: "test-device"
+                    )
+                },
+                sourceFingerprint: texts.joined(),
+                sourceSchemaVersion: schema
+            )
+        }
+
+        // Without a rollout, the app-server copy is better than nothing.
+        #expect(try await store.upsertIfChanged(conversation("codex-app-server-v3", ["partial"])))
+        // The original replaces it, and stays.
+        #expect(try await store.upsertIfChanged(conversation("codex-rollout-jsonl-v3", ["one", "two"])))
+        #expect(try await !store.upsertIfChanged(conversation("codex-app-server-v3", ["partial again"])))
+        #expect(try await store.conversation(id: "codex:session")?.events.map(\.text) == ["one", "two"])
+        // New messages in the original still arrive.
+        #expect(try await store.upsertIfChanged(conversation("codex-rollout-jsonl-v3", ["one", "two", "three"])))
+    }
+}
+
 @Test func codexUsesRolloutsWhenAppServerReturnsAnEmptySuccess() async throws {
     try await withTemporaryDirectory { root in
         let sessionDirectory = root.appendingPathComponent(".codex/sessions/2026/01/01", isDirectory: true)
@@ -701,11 +773,13 @@ private struct FixtureProcessRunner: ProcessRunning {
 
 private struct FixtureCodexAppServer: CodexAppServerProviding {
     let threads: [CodexAppServerThread]
-    func fetchThreads(since: Date?) async throws -> [CodexAppServerThread] { threads }
+    func fetchThreads(since: Date?, excluding: Set<String>) async throws -> [CodexAppServerThread] {
+        threads.filter { thread in !excluding.contains(thread.value["id"]?.stringValue ?? "") }
+    }
 }
 
 private struct ThrowingCodexAppServer: CodexAppServerProviding {
-    func fetchThreads(since: Date?) async throws -> [CodexAppServerThread] {
+    func fetchThreads(since: Date?, excluding: Set<String>) async throws -> [CodexAppServerThread] {
         throw ProviderKitError.malformedResponse("fixture forces fallback")
     }
 }

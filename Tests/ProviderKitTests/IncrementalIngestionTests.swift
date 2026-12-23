@@ -108,7 +108,7 @@ private actor IncrementalCollector {
 
 private actor CountingAppServer: CodexAppServerProviding {
     private(set) var callCount = 0
-    func fetchThreads(since: Date?) async throws -> [CodexAppServerThread] {
+    func fetchThreads(since: Date?, excluding: Set<String>) async throws -> [CodexAppServerThread] {
         callCount += 1
         return []
     }

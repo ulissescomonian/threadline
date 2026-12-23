@@ -447,6 +447,11 @@ public actor SQLiteConversationStore: ConversationStore {
         guard existingSource?[safe: 0]?.string != conversation.sourceFingerprint
                 || existingSource?[safe: 1]?.string != conversation.sourceSchemaVersion
         else { return false }
+        // Codex compresses old rollout files, after which only its app-server
+        // can still read them, and that copy omits part of the transcript. A
+        // session that receives new messages has a readable rollout again.
+        if existingSource?[safe: 1]?.string?.hasPrefix("codex-rollout-") == true,
+           conversation.sourceSchemaVersion.hasPrefix("codex-app-server-") { return false }
 
         if queuesForSync {
             let envelope = try envelopeCodec.seal(

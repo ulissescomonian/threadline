@@ -406,10 +406,11 @@ or diagnostic archive to a public issue.
 
 ### Codex
 
-Threadline prefers the Codex app-server interface and falls back to bounded
-JSONL parsing. It reads active and archived sessions under the configured Codex
-home, reconciles both representations, and prevents nested agent metadata from
-replacing its parent session identity.
+Threadline reads the active and archived rollout files under the configured Codex
+home with a bounded JSONL parser. The Codex app-server supplies only the sessions
+without a readable rollout file, such as older ones that Codex has compressed,
+and never replaces a transcript already imported from a rollout. Nested agent
+metadata never replaces its parent session identity.
 
 ### Claude Code
 

@@ -5,7 +5,8 @@ struct CodexAppServerThread: Sendable {
 }
 
 protocol CodexAppServerProviding: Sendable {
-    func fetchThreads(since: Date?) async throws -> [CodexAppServerThread]
+    /// Reads threads except those whose identifier is excluded.
+    func fetchThreads(since: Date?, excluding: Set<String>) async throws -> [CodexAppServerThread]
 }
 
 protocol CodexAppServerRPCSession: Sendable {
@@ -31,7 +32,7 @@ actor CodexStdioAppServer: CodexAppServerProviding {
         self.makeSession = makeSession
     }
 
-    func fetchThreads(since: Date?) async throws -> [CodexAppServerThread] {
+    func fetchThreads(since: Date?, excluding: Set<String> = []) async throws -> [CodexAppServerThread] {
         let session = try makeSession()
         defer { session.close() }
 
@@ -77,7 +78,8 @@ actor CodexStdioAppServer: CodexAppServerProviding {
         var seen = Set<String>()
         var output: [CodexAppServerThread] = []
         for summary in summaries {
-            guard let id = summary["id"]?.stringValue, seen.insert(id).inserted else { continue }
+            guard let id = summary["id"]?.stringValue, !excluding.contains(id),
+                  seen.insert(id).inserted else { continue }
             if let since, let updated = ProviderDates.parse(summary["updatedAt"]), updated < since { continue }
             do {
                 try Task.checkCancellation()

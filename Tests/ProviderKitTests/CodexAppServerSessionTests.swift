@@ -55,4 +55,8 @@ func codexSessionIgnoresUnrelatedMessages() async throws {
 
     let threads = try await CodexStdioAppServer(executableURL: executable).fetchThreads(since: nil)
     #expect(threads.map { $0.value["id"]?.stringValue } == ["thread-4", "thread-5", "thread-6", "thread-7"])
+
+    // An excluded session is never requested from the child process.
+    let remaining = try await CodexStdioAppServer(executableURL: executable).fetchThreads(since: nil, excluding: ["a2", "b3"])
+    #expect(remaining.map { $0.value["id"]?.stringValue } == ["thread-4", "thread-5"])
 }

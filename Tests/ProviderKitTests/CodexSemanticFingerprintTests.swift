@@ -145,7 +145,7 @@ import Testing
 private struct SemanticFixtureAppServer: CodexAppServerProviding {
     let thread: CodexAppServerThread
 
-    func fetchThreads(since: Date?) async throws -> [CodexAppServerThread] {
+    func fetchThreads(since: Date?, excluding: Set<String>) async throws -> [CodexAppServerThread] {
         [thread]
     }
 }
