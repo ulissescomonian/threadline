@@ -156,7 +156,12 @@ extension View {
     @ViewBuilder
     func threadlineGlass(in shape: some InsettableShape, tint: Color? = nil, interactive: Bool = false) -> some View {
         if #available(macOS 26, *) {
+            // The macOS 26 SDK arrived with Swift 6.2; older tools do not know it.
+            #if compiler(>=6.2)
             glassEffect(.regular.tint(tint).interactive(interactive), in: shape)
+            #else
+            background(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.regularMaterial), in: shape)
+            #endif
         } else {
             background(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.regularMaterial), in: shape)
                 .overlay { shape.strokeBorder(.white.opacity(0.14), lineWidth: 0.5) }
