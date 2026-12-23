@@ -65,6 +65,9 @@ Release assets. Do not describe an ad-hoc or locally signed app as notarized.
 - Keep UI and observable presentation state on `@MainActor`; do parsing,
   SQLite, crypto, file I/O, and synchronization off the main actor.
 - Never block an actor or the main thread with semaphores or synchronous waits.
+- Interface queries go through `ConversationReader`, which has its own
+  read-only connection. Never route them through the store actor, where they
+  would wait for imports and synchronization.
 - Prefer explicit state machines and idempotent operations over timing-based
   assumptions. Do not allow overlapping imports, syncs, or migrations.
 - Treat provider and sync files as untrusted input. Bound file, line, payload,

@@ -94,6 +94,13 @@ final class SQLiteConnection {
         }
     }
 
+    /// Groups reads into one consistent view without taking the write lock.
+    func readSnapshot<T>(_ body: () throws -> T) throws -> T {
+        try execute("BEGIN DEFERRED")
+        defer { try? execute("COMMIT") }
+        return try body()
+    }
+
     func enforceSecurePermissions() throws {
         guard path != ":memory:" else { return }
         let fileManager = FileManager.default

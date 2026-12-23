@@ -112,6 +112,44 @@ final class FolderSyncCompactionTests: XCTestCase {
         XCTAssertEqual(try space.names("segments").last?.prefix(20), "00000000000000000007")
     }
 
+    func testUploadsListTheFolderOnceUntilSomethingElseChangesIt() async throws {
+        let space = try CompactionSpace()
+        defer { space.cleanup() }
+        let writer = await space.transport("writer")
+        for revision in 1...4 {
+            try await writer.push([try space.seal(compactionConversation(id: "a", origin: "writer", revision: revision))])
+        }
+        var listings = await writer.ownPublicationListingCount
+        XCTAssertEqual(listings, 1)
+
+        // Repeating an upload is still recognized from the reused inventory.
+        try await writer.push([try space.seal(compactionConversation(id: "a", origin: "writer", revision: 4))])
+        XCTAssertEqual(try space.names("segments").count, 4)
+
+        // A file this process did not write invalidates the inventory, and its
+        // sequence is never reused.
+        let foreign = String(format: "%020lld-", 9) + String(repeating: "a", count: 64) + ".tlpack"
+        try Data("x".utf8).write(to: space.device.appending(path: "segments/\(foreign)"))
+        try await writer.push([try space.seal(compactionConversation(id: "b", origin: "writer", revision: 1))])
+        listings = await writer.ownPublicationListingCount
+        XCTAssertEqual(listings, 2)
+        XCTAssertEqual(try space.names("segments").last?.prefix(20), "00000000000000000010")
+    }
+
+    func testUploadAfterMaintenanceNeverReusesRetiredPublications() async throws {
+        let space = try CompactionSpace()
+        defer { space.cleanup() }
+        let writer = await space.transport("writer")
+        for revision in 1...3 {
+            try await writer.push([try space.seal(compactionConversation(id: "a", origin: "writer", revision: revision))])
+        }
+        let result = try await writer.compact()
+        XCTAssertEqual(result.removedVersionCount, 2)
+        // The content of a removed version returns as a new publication.
+        try await writer.push([try space.seal(compactionConversation(id: "a", origin: "writer", revision: 1))])
+        XCTAssertEqual(try space.names("segments").map { String($0.prefix(20)) }, ["00000000000000000003", "00000000000000000004"])
+    }
+
     func testUnidentifiedPublicationsAreNeverRemoved() async throws {
         let space = try CompactionSpace()
         defer { space.cleanup() }

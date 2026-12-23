@@ -6,6 +6,7 @@ public actor SQLiteConversationStore: ConversationStore {
     public nonisolated let deviceID: String
 
     private let database: SQLiteConnection
+    private nonisolated let reader: ConversationReader?
     private let envelopeCodec: any SyncEnvelopeCodec
     private let queuesForSync: Bool
     private var cachedIntegrityCheck: (result: String, checkedAtUptime: TimeInterval)?
@@ -39,6 +40,7 @@ public actor SQLiteConversationStore: ConversationStore {
         self.databasePath = databasePath
         self.deviceID = deviceID
         self.database = try SQLiteConnection(path: databasePath)
+        reader = databasePath == ":memory:" ? nil : ConversationReader(path: databasePath)
         self.envelopeCodec = envelopeCodec
         self.queuesForSync = queuesForSync
     }
@@ -47,6 +49,12 @@ public actor SQLiteConversationStore: ConversationStore {
         try database.execute("PRAGMA foreign_keys = ON")
         try database.execute("PRAGMA journal_mode = WAL")
         try database.execute("PRAGMA synchronous = NORMAL")
+        // The default checkpoints every 4 MB, which forced a full disk flush
+        // after nearly every received batch. Commits stay just as consistent.
+        try database.execute("PRAGMA wal_autocheckpoint = 8192")
+        try database.execute("PRAGMA journal_size_limit = 67108864")
+        try database.execute("PRAGMA cache_size = -32768")
+        try database.execute("PRAGMA temp_store = MEMORY")
 
         let hasExistingApplicationSchema = try database.scalarInt(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('schema_migrations', 'conversations')"
@@ -460,7 +468,22 @@ public actor SQLiteConversationStore: ConversationStore {
         return true
     }
 
-    public func listConversations(
+    /// Interface queries use the dedicated read connection. An in-memory
+    /// library exists only inside the store's own connection.
+    private nonisolated func read<T: Sendable>(
+        _ body: @Sendable (SQLiteConnection) throws -> T
+    ) async throws -> T {
+        if let reader { return try await reader.read(body) }
+        return try await readFromStoreConnection(body)
+    }
+
+    private func readFromStoreConnection<T: Sendable>(
+        _ body: @Sendable (SQLiteConnection) throws -> T
+    ) throws -> T {
+        try body(database)
+    }
+
+    public nonisolated func listConversations(
         query: String?,
         provider: ProviderKind?,
         favoritesOnly: Bool
@@ -468,74 +491,21 @@ public actor SQLiteConversationStore: ConversationStore {
         try await listConversations(query: query, provider: provider, favoritesOnly: favoritesOnly, limit: nil)
     }
 
-    public func listConversations(
+    public nonisolated func listConversations(
         query: String?,
         provider: ProviderKind?,
         favoritesOnly: Bool,
         limit: Int?
     ) async throws -> [ConversationSummary] {
-        var joins = " LEFT JOIN projects p ON p.id = c.project_id"
-        var clauses: [String] = []
-        var bindings: [SQLiteValue] = []
-
-        if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            joins += """
-             JOIN (
-               SELECT DISTINCT conversation_id FROM (
-                 SELECT conversation_id FROM conversation_fts WHERE conversation_fts MATCH ?
-                 UNION ALL
-                 SELECT conversation_id FROM conversation_fts_delta WHERE conversation_fts_delta MATCH ?
-               )
-             ) f ON f.conversation_id = c.id
-            """
-            let expression = Self.ftsExpression(query)
-            bindings.append(.text(expression))
-            bindings.append(.text(expression))
+        try await read {
+            try ConversationQueries.list(
+                in: $0, query: query, provider: provider, favoritesOnly: favoritesOnly, limit: limit
+            )
         }
-        if let provider {
-            clauses.append("c.provider = ?")
-            bindings.append(.text(provider.rawValue))
-        }
-        if favoritesOnly { clauses.append("c.is_favorite = 1") }
-
-        let whereClause = clauses.isEmpty ? "" : " WHERE " + clauses.joined(separator: " AND ")
-        if let limit { bindings.append(.integer(Int64(max(0, limit)))) }
-        let rows = try database.rows(
-            Self.summarySelect + joins + whereClause + " ORDER BY c.updated_at DESC, c.id ASC"
-                + (limit == nil ? "" : " LIMIT ?"),
-            bindings: bindings
-        )
-        return try rows.map(Self.decodeSummary)
     }
 
-    public func conversation(id: String) async throws -> ConversationDetail? {
-        let rows = try database.rows(
-            Self.summarySelect + " LEFT JOIN projects p ON p.id = c.project_id WHERE c.id = ?",
-            bindings: [.text(id)]
-        )
-        guard let row = rows.first else { return nil }
-        let summary = try Self.decodeSummary(row)
-
-        let eventRows = try database.rows(
-            """
-            SELECT id, conversation_id, sequence, timestamp, kind, role, text,
-                   metadata_json, raw_payload, content_hash, source_device_id
-            FROM events WHERE conversation_id = ? ORDER BY sequence ASC, timestamp ASC, id ASC
-            """,
-            bindings: [.text(id)]
-        )
-        let events = try eventRows.map(Self.decodeEvent)
-        let detailRow = try database.rows(
-            "SELECT notes, branch_id, parent_branch_id FROM conversations WHERE id = ?",
-            bindings: [.text(id)]
-        ).first ?? []
-        return ConversationDetail(
-            summary: summary,
-            events: events,
-            notes: detailRow[safe: 0]?.string ?? "",
-            branchID: detailRow[safe: 1]?.string ?? "main",
-            parentBranchID: detailRow[safe: 2]?.string
-        )
+    public nonisolated func conversation(id: String) async throws -> ConversationDetail? {
+        try await read { try ConversationQueries.detail(in: $0, id: id) }
     }
 
     public func setFavorite(_ favorite: Bool, conversationID: String) async throws {
@@ -756,24 +726,20 @@ public actor SQLiteConversationStore: ConversationStore {
             }
             // Authenticate every version before considering coalescing. An
             // invalid payload still enters quarantine and never selects a winner.
+            // Decryption and identity hashing need no database, so they run
+            // side by side before the transaction instead of inside the actor.
             var decoded: [DecodedRemoteConversation] = []
             var decodedIndices: [Int: Int] = [:]
             var invalid: [Int: any Error] = [:]
-            for position in start..<end {
-                let envelope = envelopes[position]
-                try Task.checkCancellation()
-                do {
-                    try SyncEnvelopeLimits.validate(envelope)
-                    let incoming = try envelopeCodec.open(envelope)
-                    decodedIndices[position] = decoded.count
-                    decoded.append(DecodedRemoteConversation(
-                        envelope: envelope,
-                        conversation: incoming
-                    ))
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    invalid[position] = error
+            let prepared = await Self.prepare(Array(envelopes[start..<end]), codec: envelopeCodec)
+            try Task.checkCancellation()
+            for (offset, result) in prepared.enumerated() {
+                switch result {
+                case .success(let record):
+                    decodedIndices[start + offset] = decoded.count
+                    decoded.append(record)
+                case .failure(let error):
+                    invalid[start + offset] = error
                 }
             }
             var committedIDs = Set<String>()
@@ -794,14 +760,21 @@ public actor SQLiteConversationStore: ConversationStore {
                         committedSuperseded += 1
                     } else if record.envelope.originDeviceID == deviceID {
                         if try shouldRestoreOwnConversation(record.conversation) {
-                            try write(record.conversation, syncAvailability: .acknowledged)
+                            try write(
+                                record.conversation, syncAvailability: .acknowledged,
+                                eventIDs: record.persistedEventIDs
+                            )
                             committedIDs.insert(record.conversation.summary.id)
                             committedWrites += 1
                         }
                     } else if let resolved = try resolveRemoteConflict(
                         record.conversation, envelope: record.envelope
                     ) {
-                        try write(resolved, syncAvailability: .availableOffline)
+                        try write(
+                            resolved, syncAvailability: .availableOffline,
+                            // A fork gets new identities.
+                            eventIDs: resolved == record.conversation ? record.persistedEventIDs : nil
+                        )
                         committedIDs.insert(resolved.summary.id)
                         committedWrites += 1
                     }
@@ -852,9 +825,53 @@ public actor SQLiteConversationStore: ConversationStore {
         ) == 0
     }
 
-    private struct DecodedRemoteConversation {
+    private struct DecodedRemoteConversation: Sendable {
         let envelope: SyncEnvelope
         let conversation: ProviderConversation
+        /// Absent when hashing failed; writing then reports the error.
+        let persistedEventIDs: [String]?
+    }
+
+    private nonisolated static func prepare(
+        _ envelopes: [SyncEnvelope],
+        codec: any SyncEnvelopeCodec
+    ) async -> [Result<DecodedRemoteConversation, any Error>] {
+        let parallelism = FolderReadPolicy.maximumConcurrentReads(
+            thermalState: ProcessInfo.processInfo.thermalState,
+            lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            processorCount: ProcessInfo.processInfo.activeProcessorCount
+        )
+        return await withTaskGroup(
+            of: (Int, Result<DecodedRemoteConversation, any Error>).self
+        ) { group in
+            var results = [Result<DecodedRemoteConversation, any Error>](
+                repeating: .failure(CancellationError()), count: envelopes.count
+            )
+            var remaining = envelopes.enumerated().makeIterator()
+            func addNext() {
+                guard !Task.isCancelled, let (index, envelope) = remaining.next() else { return }
+                group.addTask { (index, Result { try prepare(envelope, codec: codec) }) }
+            }
+            for _ in 0..<parallelism { addNext() }
+            while let (index, result) = await group.next() {
+                results[index] = result
+                addNext()
+            }
+            return results
+        }
+    }
+
+    private nonisolated static func prepare(
+        _ envelope: SyncEnvelope,
+        codec: any SyncEnvelopeCodec
+    ) throws -> DecodedRemoteConversation {
+        try SyncEnvelopeLimits.validate(envelope)
+        let conversation = try codec.open(envelope)
+        return DecodedRemoteConversation(
+            envelope: envelope,
+            conversation: conversation,
+            persistedEventIDs: try? persistedEventIDs(for: conversation)
+        )
     }
 
     private struct RemoteSessionKey: Hashable {
@@ -907,65 +924,15 @@ public actor SQLiteConversationStore: ConversationStore {
         return skipped
     }
 
-    public func healthSnapshot() async throws -> HealthSnapshot {
-        let pendingCount = try database.scalarInt(
-            "SELECT COUNT(*) FROM sync_outbox WHERE acknowledged_at IS NULL"
-        )
-        let pendingBytes = try database.scalarInt(
-            "SELECT COALESCE(SUM(length(encrypted_payload)), 0) FROM sync_outbox WHERE acknowledged_at IS NULL"
-        )
-        let conversationCount = try database.scalarInt("SELECT COUNT(*) FROM conversations")
-        let quarantineCount = try database.scalarInt("SELECT COUNT(*) FROM sync_quarantine")
-        let codexAvailable = try database.scalarInt(
-            "SELECT COUNT(*) FROM conversations WHERE provider = 'codex' LIMIT 1"
-        ) > 0
-        let claudeAvailable = try database.scalarInt(
-            "SELECT COUNT(*) FROM conversations WHERE provider = 'claude' LIMIT 1"
-        ) > 0
-        let integrity = try cachedIntegrityResult()
-        var issues: [HealthIssue] = []
-        if let integrity, integrity != "ok" {
-            issues.append(HealthIssue(
-                id: "database-integrity",
-                severity: .error,
-                title: "Database integrity check failed",
-                detail: integrity,
-                recoverySuggestion: "Restore the local index from synchronized conversation data."
-            ))
-        }
-        if pendingCount > 10_000 {
-            issues.append(HealthIssue(
-                id: "large-sync-backlog",
-                severity: .warning,
-                title: "Large synchronization backlog",
-                detail: "\(pendingCount) objects are waiting to be acknowledged.",
-                recoverySuggestion: "Check iCloud connectivity and account status."
-            ))
-        }
-        if quarantineCount > 0 {
-            issues.append(HealthIssue(
-                id: "sync-quarantine",
-                severity: .error,
-                title: "Some synchronized objects need attention",
-                detail: "\(quarantineCount) encrypted object(s) could not be safely applied and were quarantined.",
-                recoverySuggestion: "Keep Threadline updated. Quarantined payloads are retried at startup without blocking the rest of the library."
-            ))
-        }
-
-        return HealthSnapshot(
-            lastIngestAt: try metadataDate(key: "last_ingest_at"),
-            lastSyncAt: try metadataDate(key: "last_sync_at"),
-            pendingObjectCount: Int(pendingCount),
-            pendingByteCount: pendingBytes,
-            indexedConversationCount: Int(conversationCount),
-            codexAvailable: codexAvailable,
-            claudeAvailable: claudeAvailable,
-            cloudAvailable: false,
-            issues: issues
-        )
+    public nonisolated func healthSnapshot() async throws -> HealthSnapshot {
+        try await read(ConversationQueries.health)
     }
 
-    private func write(_ conversation: ProviderConversation, syncAvailability: SyncAvailability) throws {
+    private func write(
+        _ conversation: ProviderConversation,
+        syncAvailability: SyncAvailability,
+        eventIDs: [String]? = nil
+    ) throws {
         let existingSearchFields = try database.rows(
             "SELECT title, preview FROM conversations WHERE id = ?",
             bindings: [.text(conversation.summary.id)]
@@ -1016,9 +983,7 @@ public actor SQLiteConversationStore: ConversationStore {
             "SELECT id FROM events WHERE conversation_id = ? ORDER BY sequence ASC, timestamp ASC, id ASC",
             bindings: [.text(summary.id)]
         ).compactMap { $0.first?.string }
-        let incomingEventIDs = try conversation.events.enumerated().map { position, event in
-            try Self.persistedEventID(conversationID: summary.id, position: position, event: event)
-        }
+        let incomingEventIDs = try eventIDs ?? Self.persistedEventIDs(for: conversation)
         let sharedCount = min(existingEventIDs.count, incomingEventIDs.count)
         let isAppendOnly = existingEventIDs.count <= incomingEventIDs.count
             && zip(existingEventIDs.prefix(sharedCount), incomingEventIDs.prefix(sharedCount)).allSatisfy { $0.0 == $0.1 }
@@ -1180,11 +1145,6 @@ public actor SQLiteConversationStore: ConversationStore {
         return result
     }
 
-    private func cachedIntegrityResult() throws -> String? {
-        if let cachedIntegrityCheck { return cachedIntegrityCheck.result }
-        return try metadataText(key: Self.integrityCheckResultMetadataKey)
-    }
-
     private func promoteLocalOnlyConversationsToOutbox() throws {
         let conversationIDs = try database.rows(
             "SELECT id FROM conversations WHERE sync_availability = ? ORDER BY updated_at ASC, id ASC",
@@ -1283,10 +1243,21 @@ public actor SQLiteConversationStore: ConversationStore {
     /// may even repeat within one transcript. The database identity therefore
     /// includes the owning conversation and occurrence while retaining the
     /// provider's identifier in metadata for diagnostics and future adapters.
-    private static func persistedEventID(
+    private nonisolated static func persistedEventIDs(for conversation: ProviderConversation) throws -> [String] {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return try conversation.events.enumerated().map { position, event in
+            try persistedEventID(
+                conversationID: conversation.summary.id, position: position, event: event, encoder: encoder
+            )
+        }
+    }
+
+    private nonisolated static func persistedEventID(
         conversationID: String,
         position: Int,
-        event: ConversationEvent
+        event: ConversationEvent,
+        encoder: JSONEncoder
     ) throws -> String {
         let identity = PersistedEventIdentity(
             conversationID: conversationID,
@@ -1301,8 +1272,6 @@ public actor SQLiteConversationStore: ConversationStore {
             sourceDeviceID: event.sourceDeviceID,
             contentHash: event.contentHash
         )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let digest = HexEncoding.lowercaseString(SHA256.hash(data: try encoder.encode(identity)))
         return "event:\(digest)"
     }
@@ -1629,7 +1598,7 @@ public actor SQLiteConversationStore: ConversationStore {
         return Date(timeIntervalSince1970: value)
     }
 
-    private static let summarySelect = """
+    static let summarySelect = """
     SELECT c.id, c.provider, c.provider_session_id, c.title, c.preview,
       p.id, p.display_name, p.canonical_path, p.git_remote,
       c.created_at, c.updated_at, c.status, c.sync_availability, c.origin_device_id,
@@ -1640,7 +1609,7 @@ public actor SQLiteConversationStore: ConversationStore {
     internal static let preVersion5BackupSuffix = ".pre-v5.backup"
     private static let authoritativeDeviceMetadataKey = "threadline.authoritative-device.v1"
 
-    private static func decodeSummary(_ row: [SQLiteValue]) throws -> ConversationSummary {
+    static func decodeSummary(_ row: [SQLiteValue]) throws -> ConversationSummary {
         guard row.count >= 18,
               let id = row[0].string,
               let providerRaw = row[1].string, let provider = ProviderKind(rawValue: providerRaw),
@@ -1660,7 +1629,8 @@ public actor SQLiteConversationStore: ConversationStore {
                 gitRemote: row[8].string
             )
         } else { project = nil }
-        let tags: [String] = try decodeJSON(row[16].string ?? "[]")
+        let tagsJSON = row[16].string ?? "[]"
+        let tags: [String] = tagsJSON == "[]" ? [] : try decodeJSON(tagsJSON)
         return ConversationSummary(
             id: id,
             provider: provider,
@@ -1680,7 +1650,7 @@ public actor SQLiteConversationStore: ConversationStore {
         )
     }
 
-    private static func decodeEvent(_ row: [SQLiteValue]) throws -> ConversationEvent {
+    static func decodeEvent(_ row: [SQLiteValue]) throws -> ConversationEvent {
         guard row.count >= 11,
               let id = row[0].string, let conversationID = row[1].string,
               let sequence = row[2].int64, let timestamp = row[3].double,
@@ -1722,7 +1692,7 @@ public actor SQLiteConversationStore: ConversationStore {
         )
     }
 
-    private static func ftsExpression(_ input: String) -> String {
+    static func ftsExpression(_ input: String) -> String {
         let tokens = input.split(whereSeparator: { $0.isWhitespace }).map { token in
             "\"\(token.replacingOccurrences(of: "\"", with: "\"\""))\"*"
         }
@@ -1750,7 +1720,7 @@ public actor SQLiteConversationStore: ConversationStore {
     private static let syncCursorMetadataNamespace = "threadline.cursor.v1"
     private static let integrityCheckCacheInterval: TimeInterval = 24 * 60 * 60
     private static let integrityCheckDateMetadataKey = "database_integrity_checked_at"
-    private static let integrityCheckResultMetadataKey = "database_integrity_result"
+    static let integrityCheckResultMetadataKey = "database_integrity_result"
     private static let integrityCheckRequiredMetadataKey = "database_integrity_check_required"
     private static let acknowledgementBatchSize = 400
     private static let maximumStoredCursorJSONBytes =
@@ -1800,6 +1770,6 @@ private struct StoredSyncCursor: Codable {
     let cursor: SyncCursor
 }
 
-private extension Collection {
+extension Collection {
     subscript(safe index: Index) -> Element? { indices.contains(index) ? self[index] : nil }
 }

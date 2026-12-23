@@ -22,6 +22,11 @@ public actor FolderSyncTransport: SyncTransport {
     /// format that all releases understand.
     private var peers = SyncPeerCapabilities(outdatedDeviceNames: [""])
     internal private(set) var inventoryEnumerationCount = 0
+    /// What this Mac already published, reused while both folders are
+    /// provably unchanged. Listing tens of thousands of files for every batch
+    /// used to dominate the time of an upload.
+    private var ownPublications: FolderOwnPublications?
+    internal private(set) var ownPublicationListingCount = 0
 
     public init(
         rootURL: URL,
@@ -180,16 +185,26 @@ public actor FolderSyncTransport: SyncTransport {
                 let parallelism = max(1, min(FolderSyncLimits.maximumConcurrentSegmentReads, readParallelism()))
                 var chunkEnd = chunkStart
                 var readBytes: Int64 = 0
-                while chunkEnd < device.sequences.count, chunkEnd - chunkStart < parallelism {
+                let window = parallelism == 1 ? 1 : min(
+                    FolderSyncLimits.maximumReadWindowSequences,
+                    // Reading past the batch limits would be thrown away.
+                    max(parallelism, FolderSyncLimits.maximumSegmentsPerPull - pulled.count)
+                )
+                let windowBytes = min(
+                    FolderReadPolicy.maximumReadWindowBytes,
+                    Int64(SyncEnvelopeLimits.maximumPullBatchBytes - pulledPayloadBytes)
+                )
+                while chunkEnd < device.sequences.count, chunkEnd - chunkStart < window {
                     let bytes = device.sequences[chunkEnd].byteCount
                     if chunkEnd > chunkStart,
-                       bytes > FolderReadPolicy.maximumReadWindowBytes - readBytes { break }
+                       bytes > windowBytes - readBytes { break }
                     readBytes += bytes
                     chunkEnd += 1
                 }
                 let outcomes = await decodeConcurrently(
                     Array(device.sequences[chunkStart..<chunkEnd]),
-                    deviceHash: device.deviceHash
+                    deviceHash: device.deviceHash,
+                    parallelism: parallelism
                 )
                 for (sequence, outcome) in zip(
                     device.sequences[chunkStart..<chunkEnd],
@@ -323,56 +338,30 @@ public actor FolderSyncTransport: SyncTransport {
                     "published",
                     isDirectory: true
                 )
-                let existing = try FileManager.default.contentsOfDirectory(
-                    at: coordinatedURL,
-                    includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
-                    options: [.skipsHiddenFiles]
+                var own = try loadOwnPublications(
+                    segmentsURL: coordinatedURL,
+                    publicationsURL: coordinatedPublicationsURL
                 )
-                guard existing.count <= FolderSyncLimits.maximumSegmentFilesPerDevice else {
-                    throw ThreadlineError.invalidPayload(
-                        "A device folder exceeds the safe segment-count limit."
-                    )
-                }
-                let existingPublications = try FileManager.default.contentsOfDirectory(
-                    at: coordinatedPublicationsURL,
-                    includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
-                    options: [.skipsHiddenFiles]
-                )
-                guard existingPublications.count
-                        <= FolderSyncLimits.maximumSegmentFilesPerDevice else {
-                    throw ThreadlineError.invalidPayload(
-                        "A device folder exceeds the safe publication-count limit."
-                    )
-                }
+                // Kept again only after every write below succeeded.
+                ownPublications = nil
                 let retired = try retiredSequences(
                     at: coordinatedDeviceURL,
                     deviceHash: currentDeviceDirectoryName
                 )
-                let publicationsByEnvelopeHash = Dictionary(grouping: existingPublications.filter {
-                    // A retired publication no longer proves that its content
-                    // is available, so it must not suppress a new upload.
-                    Self.publicationSequence(from: $0.lastPathComponent).map { !retired.contains($0) } ?? true
-                }) {
-                    Self.publicationEnvelopeHash(from: $0.lastPathComponent) ?? ""
-                }
                 let container: FolderSegmentContainer = publishesCompactSegments ? .compact : .json
                 let format: EncryptedEnvelopeCodec.Format = publishesCompactSegments ? .compressed : .uncompressed
                 // Sequences are never reused, including those already removed.
-                var sequence = max(
-                    retired.ranges.last?.upperBound ?? 0,
-                    existing.compactMap {
-                        Self.sequence(from: $0.lastPathComponent)
-                    }.max() ?? 0,
-                    existingPublications.compactMap {
-                        Self.publicationSequence(from: $0.lastPathComponent)
-                    }.max() ?? 0
-                )
+                var sequence = max(retired.ranges.last?.upperBound ?? 0, own.maximumSequence)
 
                 var latestSegmentName: String?
                 for envelope in envelopes {
                     let envelopeHash = FolderSyncFileSystem.sha256(Data(envelope.id.utf8))
-                    let existingMarkers = (publicationsByEnvelopeHash[envelopeHash] ?? [])
-                        .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                    // A retired publication no longer proves that its content
+                    // is available, so it must not suppress a new upload.
+                    let existingMarkers = (own.markerNamesByEnvelopeHash[envelopeHash] ?? [])
+                        .filter { name in Self.publicationSequence(from: name).map { !retired.contains($0) } ?? true }
+                        .sorted()
+                        .map { coordinatedPublicationsURL.appendingPathComponent($0) }
                     var publications: [(container: FolderSegmentContainer?, marker: FolderPublicationMarker)] = []
                     for url in existingMarkers {
                         let marker = try Self.readPublicationMarker(at: url)
@@ -448,6 +437,7 @@ public actor FolderSyncTransport: SyncTransport {
                         to: coordinatedURL.appendingPathComponent(segmentName)
                     )
                     latestSegmentName = segmentName
+                    own.record(sequence: sequence, envelopeHash: envelopeHash, markerName: markerName)
                 }
 
                 // This is an advisory index, not a source of truth. Pull
@@ -478,12 +468,62 @@ public actor FolderSyncTransport: SyncTransport {
                         replaceExisting: true
                     )
                 }
+                ownPublications = own.confirmed(
+                    segments: FolderDirectoryStamp(coordinatedURL),
+                    publications: FolderDirectoryStamp(coordinatedPublicationsURL)
+                )
             } catch {
                 operationError = error
             }
         }
         if let coordinationError { throw coordinationError }
         if let operationError { throw operationError }
+    }
+
+    private func loadOwnPublications(
+        segmentsURL: URL,
+        publicationsURL: URL
+    ) throws -> FolderOwnPublications {
+        // Stamps are taken first: a change during the listing then differs
+        // from the stamp and forces a new listing next time.
+        let segmentsStamp = FolderDirectoryStamp(segmentsURL)
+        let publicationsStamp = FolderDirectoryStamp(publicationsURL)
+        if let ownPublications,
+           segmentsStamp != nil, publicationsStamp != nil,
+           ownPublications.segmentsStamp == segmentsStamp,
+           ownPublications.publicationsStamp == publicationsStamp {
+            return ownPublications
+        }
+        ownPublicationListingCount += 1
+        let segments = try FileManager.default.contentsOfDirectory(
+            at: segmentsURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+        )
+        let publications = try FileManager.default.contentsOfDirectory(
+            at: publicationsURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+        )
+        var own = FolderOwnPublications(
+            segmentsStamp: segmentsStamp,
+            publicationsStamp: publicationsStamp,
+            segmentCount: segments.count,
+            publicationCount: publications.count
+        )
+        for segment in segments {
+            own.maximumSequence = max(own.maximumSequence, Self.sequence(from: segment.lastPathComponent) ?? 0)
+        }
+        for publication in publications {
+            let name = publication.lastPathComponent
+            guard let sequence = Self.publicationSequence(from: name),
+                  let envelopeHash = Self.publicationEnvelopeHash(from: name) else { continue }
+            own.maximumSequence = max(own.maximumSequence, sequence)
+            own.markerNamesByEnvelopeHash[envelopeHash, default: []].append(name)
+        }
+        guard own.segmentCount <= FolderSyncLimits.maximumSegmentFilesPerDevice else {
+            throw ThreadlineError.invalidPayload("A device folder exceeds the safe segment-count limit.")
+        }
+        guard own.publicationCount <= FolderSyncLimits.maximumSegmentFilesPerDevice else {
+            throw ThreadlineError.invalidPayload("A device folder exceeds the safe publication-count limit.")
+        }
+        return own
     }
 
     private func verifyExistingPublication(
@@ -986,7 +1026,8 @@ public actor FolderSyncTransport: SyncTransport {
 
     private func decodeConcurrently(
         _ sequences: [FolderPendingSequence],
-        deviceHash: String
+        deviceHash: String,
+        parallelism: Int
     ) async -> [FolderSequenceDecodeOutcome] {
         let reader = segmentDataReader
         let executor = segmentReadExecutor
@@ -994,7 +1035,9 @@ public actor FolderSyncTransport: SyncTransport {
             of: (Int, FolderSequenceDecodeOutcome).self,
             returning: [FolderSequenceDecodeOutcome].self
         ) { group in
-            for (index, sequence) in sequences.enumerated() {
+            var remaining = sequences.enumerated().makeIterator()
+            func addNext() {
+                guard let (index, sequence) = remaining.next() else { return }
                 group.addTask {
                     let outcome = await Self.decode(
                         sequence,
@@ -1009,8 +1052,14 @@ public actor FolderSyncTransport: SyncTransport {
                 repeating: FolderSequenceDecodeOutcome.transientFailure,
                 count: sequences.count
             )
-            for await (index, outcome) in group {
+            for _ in 0..<max(1, parallelism) { addNext() }
+            while let (index, outcome) = await group.next() {
                 ordered[index] = outcome
+                // Nothing after an unavailable or cancelled read can be used.
+                switch outcome {
+                case .decoded: addNext()
+                case .transientFailure, .cancelled: break
+                }
             }
             return ordered
         }
@@ -1582,8 +1631,75 @@ private final class FolderSegmentReadResolution: @unchecked Sendable {
     }
 }
 
+/// Identity of a directory's contents. Adding or removing an entry changes
+/// both the modification time and, on APFS, the number of links.
+struct FolderDirectoryStamp: Equatable {
+    let inode: UInt64
+    let seconds: Int
+    let nanoseconds: Int
+    let linkCount: Int
+
+    init?(_ url: URL) {
+        var information = stat()
+        guard lstat(url.path, &information) == 0 else { return nil }
+        inode = UInt64(information.st_ino)
+        seconds = information.st_mtimespec.tv_sec
+        nanoseconds = information.st_mtimespec.tv_nsec
+        linkCount = Int(information.st_nlink)
+    }
+}
+
+private struct FolderOwnPublications {
+    var segmentsStamp: FolderDirectoryStamp?
+    var publicationsStamp: FolderDirectoryStamp?
+    var segmentCount: Int
+    var publicationCount: Int
+    var maximumSequence: Int64 = 0
+    var markerNamesByEnvelopeHash: [String: [String]] = [:]
+    private var addedFileCount = 0
+
+    init(
+        segmentsStamp: FolderDirectoryStamp?,
+        publicationsStamp: FolderDirectoryStamp?,
+        segmentCount: Int,
+        publicationCount: Int
+    ) {
+        self.segmentsStamp = segmentsStamp
+        self.publicationsStamp = publicationsStamp
+        self.segmentCount = segmentCount
+        self.publicationCount = publicationCount
+    }
+
+    mutating func record(sequence: Int64, envelopeHash: String, markerName: String) {
+        maximumSequence = max(maximumSequence, sequence)
+        markerNamesByEnvelopeHash[envelopeHash, default: []].append(markerName)
+        segmentCount += 1
+        publicationCount += 1
+        addedFileCount += 1
+    }
+
+    /// Reusable only when this append explains every new entry. Anything else
+    /// means that another writer touched the folder and it must be listed.
+    func confirmed(segments: FolderDirectoryStamp?, publications: FolderDirectoryStamp?) -> Self? {
+        guard let segments, let publications, let segmentsStamp, let publicationsStamp,
+              segmentCount <= FolderReadPolicy.maximumCachedSegmentFiles,
+              publicationCount <= FolderReadPolicy.maximumCachedSegmentFiles,
+              segments.inode == segmentsStamp.inode, publications.inode == publicationsStamp.inode,
+              segments.linkCount == segmentsStamp.linkCount + addedFileCount,
+              publications.linkCount == publicationsStamp.linkCount + addedFileCount else { return nil }
+        var copy = self
+        copy.segmentsStamp = segments
+        copy.publicationsStamp = publications
+        copy.addedFileCount = 0
+        return copy
+    }
+}
+
 private extension FolderSyncLimits {
     static let maximumDuplicateSegmentsPerSequence = 8
+    /// Sequences read ahead as one ordered window. A slow download then holds
+    /// back its own slot instead of every read behind it.
+    static let maximumReadWindowSequences = 64
     static let maximumConcurrentSegmentReads = 8
     static let segmentReadTimeout: TimeInterval = 45
     static let maximumSegmentFilesPerDevice = 1_000_000
