@@ -9,19 +9,24 @@ protocol CodexAppServerProviding: Sendable {
     func fetchThreads(since: Date?, excluding: Set<String>) async throws -> [CodexAppServerThread]
 }
 
+/// Makes Codex aware of session files that it did not write itself.
+protocol CodexSessionListing: Sendable {
+    func registerSessions(since: Date) async throws
+}
+
 protocol CodexAppServerRPCSession: Sendable {
     func request(method: String, params: JSONValue, timeout: TimeInterval) throws -> JSONValue
     func notify(method: String, params: JSONValue) throws
     func close()
 }
 
-actor CodexStdioAppServer: CodexAppServerProviding {
+actor CodexStdioAppServer: CodexAppServerProviding, CodexSessionListing {
     private let requestTimeout: TimeInterval
     private let makeSession: @Sendable () throws -> any CodexAppServerRPCSession
 
-    init(executableURL: URL, requestTimeout: TimeInterval = 10) {
+    init(executableURL: URL, codexHomeURL: URL? = nil, requestTimeout: TimeInterval = 10) {
         self.requestTimeout = requestTimeout
-        makeSession = { try JSONRPCStdioSession(executableURL: executableURL) }
+        makeSession = { try JSONRPCStdioSession(executableURL: executableURL, codexHomeURL: codexHomeURL) }
     }
 
     init(
@@ -33,24 +38,8 @@ actor CodexStdioAppServer: CodexAppServerProviding {
     }
 
     func fetchThreads(since: Date?, excluding: Set<String> = []) async throws -> [CodexAppServerThread] {
-        let session = try makeSession()
+        let session = try openSession()
         defer { session.close() }
-
-        _ = try session.request(
-            method: "initialize",
-            params: .object([
-                "clientInfo": .object([
-                    "name": .string("threadline"),
-                    "title": .string("Threadline"),
-                    "version": .string("0.1.0"),
-                ]),
-                "capabilities": .object([
-                    "optOutNotificationMethods": .array([]),
-                ]),
-            ]),
-            timeout: requestTimeout
-        )
-        try session.notify(method: "initialized", params: .object([:]))
 
         var summaries: [JSONValue] = []
         for archived in [false, true] {
@@ -101,6 +90,60 @@ actor CodexStdioAppServer: CodexAppServerProviding {
             }
         }
         return output
+    }
+
+    /// The `codex resume` screen shows only sessions Codex has registered. A
+    /// listing that is not limited to its database also looks at the files, and
+    /// registers the ones it did not know.
+    func registerSessions(since: Date) async throws {
+        let session = try openSession()
+        defer { session.close() }
+        var cursor: String?
+        var pageCount = 0
+        repeat {
+            try Task.checkCancellation()
+            var params: [String: JSONValue] = [
+                "limit": .number(100),
+                "sortKey": .string("updated_at"),
+                "sortDirection": .string("desc"),
+            ]
+            if let cursor { params["cursor"] = .string(cursor) }
+            // Looking through every file takes longer than reading the database.
+            let result = try session.request(
+                method: "thread/list", params: .object(params), timeout: requestTimeout * 6
+            )
+            pageCount += 1
+            let page = result["data"]?.arrayValue ?? []
+            let isComplete = page.isEmpty || Self.crossedKnownBoundary(in: page, since: since)
+            cursor = isComplete ? nil : result["nextCursor"]?.stringValue
+        } while cursor != nil && pageCount < Self.maximumListingPageCount
+    }
+
+    private static let maximumListingPageCount = 200
+
+    private func openSession() throws -> any CodexAppServerRPCSession {
+        let session = try makeSession()
+        do {
+            _ = try session.request(
+                method: "initialize",
+                params: .object([
+                    "clientInfo": .object([
+                        "name": .string("threadline"),
+                        "title": .string("Threadline"),
+                        "version": .string("0.1.0"),
+                    ]),
+                    "capabilities": .object([
+                        "optOutNotificationMethods": .array([]),
+                    ]),
+                ]),
+                timeout: requestTimeout
+            )
+            try session.notify(method: "initialized", params: .object([:]))
+        } catch {
+            session.close()
+            throw error
+        }
+        return session
     }
 
     /// `thread/list` is explicitly ordered newest-first. Consume the complete
@@ -205,8 +248,12 @@ private final class JSONRPCStdioSession: CodexAppServerRPCSession, @unchecked Se
     private var isClosed = false
     private var oversizedResponseDetected = false
 
-    init(executableURL: URL) throws {
+    init(executableURL: URL, codexHomeURL: URL?) throws {
         let process = Process()
+        if let codexHomeURL {
+            process.environment = ProcessInfo.processInfo.environment
+                .merging(["CODEX_HOME": codexHomeURL.path]) { _, configured in configured }
+        }
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()

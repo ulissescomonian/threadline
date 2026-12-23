@@ -128,6 +128,10 @@ validation for both unchanged libraries and a changing selected conversation.
   `.jsonl.zst`. Never touch a file another process has open. Continue a compacted
   session with a plain file beside it, which Codex prefers, and leave the
   compacted one alone. Never open or change Codex's own databases.
+- `codex resume` shows only sessions Codex has registered. After adding files, ask
+  its app-server for a listing that is not limited to the database, and repeat a
+  failed request in the next run. Check changes here against the real screen in an
+  isolated `CODEX_HOME`; the app-server alone lists files the screen does not.
 - When two Macs continue the same session, keep both versions: the local file
   stays untouched and the other one becomes a separate session. Never bring back
   a session the user removed from a Mac.

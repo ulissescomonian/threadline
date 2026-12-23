@@ -10,8 +10,8 @@ import os
 /// belong together exactly when one is the beginning of the other. It compacts
 /// sessions that stay idle for days (`.jsonl.zst`) and prefers a plain file
 /// beside the compacted one, which lets Threadline continue such a session
-/// without touching the compacted copy. Codex finds new files by itself; its
-/// database is never opened.
+/// without touching the compacted copy. Codex is asked to register new files;
+/// its database is never opened.
 public struct CodexSessionFiles: SessionFiles {
     public let provider = ProviderKind.codex
 
@@ -28,10 +28,20 @@ public struct CodexSessionFiles: SessionFiles {
 
     private let sessionsURL: URL
     private let archiveURL: URL
+    private let listing: (any CodexSessionListing)?
     /// Spares reading the beginning of unchanged files in every pass.
     private let details = OSAllocatedUnfairLock<[String: Details]>(initialState: [:])
 
-    public init(codexHomeURL: URL) {
+    /// - Parameter executableURL: the `codex` command, which registers sessions
+    ///   added here. Without it, Codex shows them only when asked by identifier.
+    public init(codexHomeURL: URL, executableURL: URL?) {
+        self.init(codexHomeURL: codexHomeURL, listing: executableURL.map {
+            CodexStdioAppServer(executableURL: $0, codexHomeURL: codexHomeURL)
+        })
+    }
+
+    init(codexHomeURL: URL, listing: (any CodexSessionListing)? = nil) {
+        self.listing = listing
         sessionsURL = codexHomeURL.appendingPathComponent("sessions", isDirectory: true).standardizedFileURL
         archiveURL = codexHomeURL.appendingPathComponent("archived_sessions", isDirectory: true).standardizedFileURL
     }
@@ -143,6 +153,11 @@ public struct CodexSessionFiles: SessionFiles {
     }
 
     // MARK: Received sessions
+
+    public func refreshList(since: Date) async throws {
+        guard let listing else { throw ProviderKitError.executableUnavailable("codex") }
+        try await listing.registerSessions(since: since)
+    }
 
     public func integrate(
         _ remoteFile: URL,

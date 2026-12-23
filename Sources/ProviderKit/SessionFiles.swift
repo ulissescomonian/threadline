@@ -26,6 +26,12 @@ public protocol SessionFiles: Sendable {
         existing: (String) -> URL?,
         wasRemoved: (String) -> Bool
     ) throws -> SessionIntegration
+    /// Called after files were added or continued, so the provider offers them.
+    func refreshList(since: Date) async throws
+}
+
+extension SessionFiles {
+    public func refreshList(since: Date) async throws {}
 }
 
 public struct SessionInventory: Sendable {

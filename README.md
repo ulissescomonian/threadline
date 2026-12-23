@@ -68,6 +68,8 @@ folders or places its live SQLite database in cloud storage.
 - open sessions wait until they have been quiet for 10 minutes
 - a Codex session that is still open in a terminal or app is never touched
 - sessions that Codex already compacted are shared and continued too
+- Threadline asks the `codex` command to list the sessions it added; one that was
+  continued elsewhere keeps its old date in that list until you open it
 - subagent transcripts, tool result attachments, and Codex side chats are not
   shared
 - Codex keeps absolute project paths, so its sessions are listed under the same

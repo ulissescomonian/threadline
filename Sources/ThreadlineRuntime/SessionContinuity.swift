@@ -32,6 +32,8 @@ public actor SessionContinuity {
     static let quietInterval: TimeInterval = 10 * 60
     static let activeSharingInterval: TimeInterval = 60 * 60
     public static let defaultUploadBudget: Int64 = 256 * 1_024 * 1_024
+    /// The first exchange takes long, so its sessions appear along the way.
+    static let listingInterval: TimeInterval = 60
     private static let maximumStateByteCount = 16 * 1_024 * 1_024
 
     /// Contains session identifiers and sizes, never conversation content.
@@ -43,6 +45,9 @@ public actor SessionContinuity {
         var received: [String: Int64] = [:]
         /// Sessions that existed here. A missing one was removed on purpose.
         var known: Set<String> = []
+        /// Providers that have not listed the received sessions yet. Missing in
+        /// records written before providers were asked to.
+        var unlisted: Set<ProviderKind>?
     }
 
     private static let logger = Logger(subsystem: "com.ulisses.threadline", category: "sessions")
@@ -86,7 +91,9 @@ public actor SessionContinuity {
             state.known.formUnion(inventory.archivedIDs)
             destinations[files.provider] = Destination(files: files, locations: inventory.locations)
         }
+        if state.unlisted == nil { state.unlisted = state.received.isEmpty ? [] : Set(destinations.keys) }
         try await receive(from: devices, into: &destinations, oldest: oldest, state: &state, summary: &summary)
+        try await refreshLists(of: destinations, oldest: oldest, state: &state)
         try saveState(state)
         try await share(
             providers, state: state, oldest: oldest, immediately: immediately,
@@ -119,6 +126,7 @@ public actor SessionContinuity {
         state: inout State,
         summary: inout SessionContinuitySummary
     ) async throws {
+        var lastListing = Date()
         let active = devices.filter { !$0.isRetired }
         let names = Dictionary(active.map { ($0.id, $0.displayName) }, uniquingKeysWith: { first, _ in first })
         for remote in await mirror.remoteTranscripts(deviceIDs: active.map(\.id)) {
@@ -161,11 +169,32 @@ public actor SessionContinuity {
                     destinations[transcript.provider]?.locations[session.sessionID] = session.url
                     state.known.insert(session.sessionID)
                     state.received[session.sessionID] = session.byteCount
+                    state.unlisted?.insert(transcript.provider)
                     summary.updatedCount += 1
                 }
                 state.handled[key] = version
                 // An interruption must not lose track of a file already written.
                 try saveState(state)
+                if Date().timeIntervalSince(lastListing) >= Self.listingInterval {
+                    try await refreshLists(of: destinations, oldest: oldest, state: &state)
+                    lastListing = Date()
+                }
+            }
+        }
+    }
+
+    /// A provider that cannot answer now is asked again in the next run.
+    private func refreshLists(
+        of destinations: [ProviderKind: Destination], oldest: Date, state: inout State
+    ) async throws {
+        for (provider, destination) in destinations where state.unlisted?.contains(provider) == true {
+            do {
+                try await destination.files.refreshList(since: oldest)
+                state.unlisted?.remove(provider)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                Self.logger.error("Received sessions could not be listed yet: \(error.localizedDescription, privacy: .private(mask: .hash))")
             }
         }
     }

@@ -332,7 +332,10 @@ public actor ApplicationServices {
                     ),
                     providers: [
                         ClaudeSessionFiles(claudeHomeURL: configuration.claudeHomeURL),
-                        CodexSessionFiles(codexHomeURL: configuration.codexHomeURL),
+                        CodexSessionFiles(
+                            codexHomeURL: configuration.codexHomeURL,
+                            executableURL: environment.executable(named: "codex")
+                        ),
                     ],
                     applicationSupportURL: configuration.applicationSupportURL
                 )

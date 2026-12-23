@@ -147,6 +147,37 @@ import Testing
     } == ["first", "oversized", "third"])
 }
 
+@Test func codexRegistersNewSessionFilesByListingBeyondItsDatabase() async throws {
+    let session = RecordingCodexRPCSession { method, _, callCount in
+        guard method == "thread/list" else { return .object([:]) }
+        return switch callCount {
+        case 1: listPage(summaries: [summary("new", updatedAt: 1_010)], nextCursor: "page-2")
+        case 2: listPage(summaries: [summary("old", updatedAt: 900)], nextCursor: "must-not-be-read")
+        default: throw ProviderKitError.malformedResponse("Pagination continued after the sharing window")
+        }
+    }
+    let server = CodexStdioAppServer(makeSession: { session })
+
+    try await server.registerSessions(since: Date(timeIntervalSince1970: 1_000))
+
+    let lists = session.requests(method: "thread/list")
+    #expect(lists.map { $0.params["cursor"]?.stringValue } == [nil, "page-2"])
+    #expect(lists.allSatisfy { $0.params["useStateDbOnly"] == nil }, "A database listing never registers files")
+    #expect(session.requests(method: "thread/read").isEmpty)
+    #expect(session.closeCount == 1)
+}
+
+@Test func codexReportsAFailedRegistrationSoItIsRepeated() async throws {
+    let session = RecordingCodexRPCSession { method, _, _ in
+        guard method == "initialize" else { throw ProviderKitError.processTimedOut("codex app-server") }
+        return .object([:])
+    }
+    await #expect(throws: ProviderKitError.self) {
+        try await CodexStdioAppServer(makeSession: { session }).registerSessions(since: .distantPast)
+    }
+    #expect(session.closeCount == 1)
+}
+
 private final class RecordingCodexRPCSession: CodexAppServerRPCSession, @unchecked Sendable {
     struct Request: Sendable {
         let method: String

@@ -169,7 +169,67 @@ final class SessionContinuityTests: XCTestCase {
         XCTAssertEqual(received.receivedCount, 1)
     }
 
+    func testReceivedSessionsAreListedOnceAndAgainAfterAFailure() async throws {
+        let mini = try Mac("mini", self), book = try Mac("book", self)
+        try mini.writeCodex(session, ["one"], at: start)
+        _ = try await mini.run()
+        let sent = await mini.listing.requestCount
+        XCTAssertEqual(sent, 0, "Nothing was added on the Mac that shares")
+
+        await book.listing.setFails(true)
+        let received = try await book.run()
+        XCTAssertEqual(received.updatedCount, 1, "The session arrives even when the provider cannot list it")
+        await book.listing.setFails(false)
+        for _ in 0..<3 { _ = try await book.run() }
+        let requested = await book.listing.requestCount
+        XCTAssertEqual(requested, 2, "One failure, one success, and no more")
+    }
+
+    func testSessionsReceivedByAnEarlierVersionAreListedToo() async throws {
+        let mini = try Mac("mini", self), book = try Mac("book", self)
+        try mini.writeCodex(session, ["one"], at: start)
+        _ = try await mini.run()
+        _ = try await book.run()
+        let record = root.appending(path: "book/support/session-continuity.json")
+        var state = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: record)) as? [String: Any])
+        XCTAssertNotNil(state.removeValue(forKey: "unlisted"))
+        try JSONSerialization.data(withJSONObject: state).write(to: record)
+        _ = try await book.run()
+        let requested = await book.listing.requestCount
+        XCTAssertEqual(requested, 2)
+    }
+
+    private actor Listing {
+        private(set) var requestCount = 0
+        private var fails = false
+        func setFails(_ value: Bool) { fails = value }
+        func request() throws {
+            requestCount += 1
+            if fails { throw ThreadlineError.unavailable("Synthetic failure") }
+        }
+    }
+
+    /// Codex files with a stand-in for the command that lists them.
+    private struct ListedCodexFiles: SessionFiles {
+        let files: CodexSessionFiles
+        let listing: Listing
+        var provider: ProviderKind { files.provider }
+        var isAvailable: Bool { files.isAvailable }
+        func inventory(since: Date) -> SessionInventory { files.inventory(since: since) }
+        func hasMessages(in url: URL, after offset: Int64) -> Bool { files.hasMessages(in: url, after: offset) }
+        func refreshList(since: Date) async throws { try await listing.request() }
+        func integrate(
+            _ remoteFile: URL, _ incoming: IncomingSession, quietSince: Date,
+            existing: (String) -> URL?, wasRemoved: (String) -> Bool
+        ) throws -> SessionIntegration {
+            try files.integrate(
+                remoteFile, incoming, quietSince: quietSince, existing: existing, wasRemoved: wasRemoved
+            )
+        }
+    }
+
     private struct Mac {
+        let listing = Listing()
         let projects: URL
         let codexSessions: URL
         let mirror: FolderTranscriptMirror
@@ -195,7 +255,10 @@ final class SessionContinuityTests: XCTestCase {
                     ClaudeSessionFiles(
                         claudeHomeURL: home.appending(path: "claude"), homeDirectoryURL: URL(filePath: "/Users/\(id)")
                     ),
-                    CodexSessionFiles(codexHomeURL: home.appending(path: "codex")),
+                    ListedCodexFiles(
+                        files: CodexSessionFiles(codexHomeURL: home.appending(path: "codex"), executableURL: nil),
+                        listing: listing
+                    ),
                 ],
                 applicationSupportURL: support
             )
