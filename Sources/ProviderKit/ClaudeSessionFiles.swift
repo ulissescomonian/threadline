@@ -7,46 +7,11 @@ import Foundation
 ///
 /// Existing bytes are never changed, moved, or deleted. A session file is
 /// either created, or continued by appending the lines it is missing.
-public struct ClaudeSessionFiles: Sendable {
-    public struct Incoming: Sendable {
-        public let sessionID: String
-        public let relativePath: String
-        public let modifiedAt: Date
-        public let deviceID: String
-        public let deviceName: String
-
-        public init(sessionID: String, relativePath: String, modifiedAt: Date, deviceID: String, deviceName: String) {
-            self.sessionID = sessionID
-            self.relativePath = relativePath
-            self.modifiedAt = modifiedAt
-            self.deviceID = deviceID
-            self.deviceName = deviceName
-        }
-    }
-
-    public enum Outcome: Sendable, Equatable {
-        /// This Mac already has everything the other one shared.
-        case unchanged
-        /// The local file is in use. Nothing was written.
-        case deferred
-        case installed(LocalSession)
-        case extended(LocalSession)
-        /// Both Macs continued the session, so the other version was added as
-        /// a separate session.
-        case keptBoth(LocalSession)
-        /// The user removed this session here, and it stays removed.
-        case removedHere
-    }
-
-    public struct LocalSession: Sendable, Equatable {
-        public let sessionID: String
-        public let url: URL
-        public let byteCount: Int64
-    }
+public struct ClaudeSessionFiles: SessionFiles {
+    public let provider = ProviderKind.claude
 
     /// Stands for the encoded home folder, which differs between user names.
     private static let homePlaceholder = "~"
-    private static let maximumVersionCount = 4
 
     private let projectsURL: URL
     private let encodedHome: String
@@ -58,9 +23,17 @@ public struct ClaudeSessionFiles: Sendable {
 
     /// Claude Code was never used on this Mac when its folder is missing, and
     /// Threadline does not create it.
-    public var isAvailable: Bool { Self.isRealDirectory(projectsURL) }
+    public var isAvailable: Bool { SessionFileStore.isRealDirectory(projectsURL) }
 
     // MARK: Local sessions
+
+    public func inventory(since: Date) -> SessionInventory {
+        let sessions = sessions()
+        return SessionInventory(
+            locations: Dictionary(sessions.map { ($0.sessionID, $0.url) }, uniquingKeysWith: { first, _ in first }),
+            recent: sessions.filter { $0.modifiedAt >= since }
+        )
+    }
 
     /// Main sessions only. Subagent transcripts cannot be resumed on their own.
     public func sessions() -> [TranscriptSource] {
@@ -73,13 +46,13 @@ public struct ClaudeSessionFiles: Sendable {
         let projects = (try? manager.contentsOfDirectory(
             at: projectsURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
         )) ?? []
-        for project in projects where Self.isRealDirectory(project) {
+        for project in projects where SessionFileStore.isRealDirectory(project) {
             let files = (try? manager.contentsOfDirectory(
                 at: project, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
             )) ?? []
             for file in files where file.pathExtension == "jsonl" {
                 let sessionID = file.deletingPathExtension().lastPathComponent
-                guard Self.isSessionID(sessionID),
+                guard SessionFileStore.isSessionID(sessionID),
                       let values = try? file.resourceValues(forKeys: keys),
                       values.isRegularFile == true, values.isSymbolicLink != true,
                       let byteCount = values.fileSize, let modifiedAt = values.contentModificationDate
@@ -111,11 +84,11 @@ public struct ClaudeSessionFiles: Sendable {
     ///   - quietSince: files changed after this date may be open and are left alone.
     public func integrate(
         _ remoteFile: URL,
-        _ incoming: Incoming,
+        _ incoming: IncomingSession,
         quietSince: Date,
         existing: (String) -> URL?,
         wasRemoved: (String) -> Bool
-    ) throws -> Outcome {
+    ) throws -> SessionIntegration {
         guard isAvailable, let folder = destinationFolder(for: incoming) else {
             throw ThreadlineError.invalidPayload("A shared session has an unsafe location.")
         }
@@ -123,22 +96,22 @@ public struct ClaudeSessionFiles: Sendable {
         guard remote.lines.contains(where: \.isMessage) else { return .unchanged }
 
         var sessionID = incoming.sessionID
-        for version in 0..<Self.maximumVersionCount {
+        for version in 0..<SessionFileStore.maximumVersionCount {
             let isOriginal = version == 0
             guard let localURL = existing(sessionID) else {
                 if wasRemoved(sessionID) { return .removedHere }
                 let url = folder.appendingPathComponent("\(sessionID).jsonl")
-                try create(at: url, modifiedAt: incoming.modifiedAt) { temporary in
+                try SessionFileStore.create(at: url, below: projectsURL, modifiedAt: incoming.modifiedAt) { temporary in
                     // Copying the file keeps very large sessions out of memory.
                     if isOriginal { return try FileManager.default.copyItem(at: remoteFile, to: temporary) }
                     var content = remote.content(of: remote.lines, renaming: incoming.sessionID, to: sessionID)
                     content.append(remote.titleLine(for: sessionID, deviceName: incoming.deviceName))
                     try content.write(to: temporary, options: [.withoutOverwriting])
                 }
-                let session = LocalSession(sessionID: sessionID, url: url, byteCount: try Self.state(of: url).byteCount)
+                let session = LocalSession(sessionID: sessionID, url: url, byteCount: try SessionFileStore.state(of: url).byteCount)
                 return isOriginal ? .installed(session) : .keptBoth(session)
             }
-            let before = try Self.state(of: localURL)
+            let before = try SessionFileStore.state(of: localURL)
             let local = Transcript(try Data(contentsOf: localURL, options: [.mappedIfSafe]))
             guard let firstMissing = remote.firstMessage(missingFrom: local) else { return .unchanged }
             if local.firstMessage(missingFrom: remote) == nil {
@@ -147,83 +120,15 @@ public struct ClaudeSessionFiles: Sendable {
                     of: remote.lines(missingFrom: local), renaming: incoming.sessionID, to: sessionID
                 )
                 if !isOriginal { addition.append(remote.titleLine(for: sessionID, deviceName: incoming.deviceName)) }
-                guard let byteCount = try append(
+                guard let byteCount = try SessionFileStore.append(
                     addition, to: localURL, expecting: before,
                     endsWithNewline: local.endsWithNewline, modifiedAt: incoming.modifiedAt
                 ) else { return .deferred }
                 return .extended(LocalSession(sessionID: sessionID, url: localURL, byteCount: byteCount))
             }
-            sessionID = Self.versionID(of: sessionID, deviceID: incoming.deviceID, divergingAt: firstMissing)
+            sessionID = SessionFileStore.versionID(of: sessionID, deviceID: incoming.deviceID, divergingAt: firstMissing)
         }
         return .unchanged
-    }
-
-    // MARK: Files
-
-    private struct FileState: Equatable {
-        let byteCount: Int64
-        let modifiedAt: Date
-    }
-
-    private static func state(of url: URL) throws -> FileState {
-        var fresh = url
-        fresh.removeAllCachedResourceValues()
-        let values = try fresh.resourceValues(forKeys: [
-            .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey,
-        ])
-        guard values.isRegularFile == true, values.isSymbolicLink != true,
-              let byteCount = values.fileSize, let modifiedAt = values.contentModificationDate else {
-            throw ThreadlineError.invalidPayload("A local session is not a regular file.")
-        }
-        return FileState(byteCount: Int64(byteCount), modifiedAt: modifiedAt)
-    }
-
-    private func create(at url: URL, modifiedAt: Date, writing: (URL) throws -> Void) throws {
-        let manager = FileManager.default
-        let folder = url.deletingLastPathComponent()
-        if !manager.fileExists(atPath: folder.path) {
-            try manager.createDirectory(
-                at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
-            )
-        }
-        guard Self.isRealDirectory(folder) else {
-            throw ThreadlineError.invalidPayload("A session folder is not a safe directory.")
-        }
-        let temporary = folder.appendingPathComponent(".threadline-\(UUID().uuidString).partial")
-        do {
-            try writing(temporary)
-            try manager.setAttributes(
-                [.posixPermissions: 0o600, .modificationDate: modifiedAt], ofItemAtPath: temporary.path
-            )
-            // Moving refuses to replace a session created in the meantime.
-            try manager.moveItem(at: temporary, to: url)
-        } catch {
-            try? manager.removeItem(at: temporary)
-            throw error
-        }
-    }
-
-    /// Returns `nil` when the file changed after it was compared.
-    private func append(
-        _ content: Data, to url: URL, expecting expected: FileState,
-        endsWithNewline: Bool, modifiedAt: Date
-    ) throws -> Int64? {
-        var addition = Data()
-        if !endsWithNewline { addition.append(UInt8(ascii: "\n")) }
-        addition.append(content)
-        let descriptor = open(url.path, O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC)
-        guard descriptor >= 0 else { throw ThreadlineError.unavailable("A local session could not be opened.") }
-        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        defer { try? handle.close() }
-        guard try Self.state(of: url) == expected else { return nil }
-        try handle.write(contentsOf: addition)
-        try? FileManager.default.setAttributes([.modificationDate: modifiedAt], ofItemAtPath: url.path)
-        return try Self.state(of: url).byteCount
-    }
-
-    private static func isRealDirectory(_ url: URL) -> Bool {
-        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        return values?.isDirectory == true && values?.isSymbolicLink != true
     }
 
     // MARK: Names
@@ -235,9 +140,9 @@ public struct ClaudeSessionFiles: Sendable {
 
     /// Accepts only `<project folder>/<session>.jsonl`, with the characters
     /// Claude Code itself uses for project folders.
-    private func destinationFolder(for incoming: Incoming) -> URL? {
+    private func destinationFolder(for incoming: IncomingSession) -> URL? {
         let parts = incoming.relativePath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-        guard parts.count == 2, Self.isSessionID(incoming.sessionID),
+        guard parts.count == 2, SessionFileStore.isSessionID(incoming.sessionID),
               parts[1] == "\(incoming.sessionID).jsonl" else { return nil }
         var name = parts[0]
         if name.hasPrefix(Self.homePlaceholder) {
@@ -261,19 +166,6 @@ public struct ClaudeSessionFiles: Sendable {
              UInt8(ascii: "0")...UInt8(ascii: "9"): true
         default: false
         }
-    }
-
-    static func isSessionID(_ value: String) -> Bool {
-        value.utf8.count == 36 && value == value.lowercased() && UUID(uuidString: value) != nil
-    }
-
-    /// The same divergence always produces the same identifier, so later
-    /// updates continue the version that was already added.
-    private static func versionID(of sessionID: String, deviceID: String, divergingAt message: String) -> String {
-        var bytes = Array(SHA256.hash(data: Data("\(sessionID)|\(deviceID)|\(message)".utf8)).prefix(16))
-        bytes[6] = bytes[6] & 0x0f | 0x80
-        bytes[8] = bytes[8] & 0x3f | 0x80
-        return NSUUID(uuidBytes: bytes).uuidString.lowercased()
     }
 }
 

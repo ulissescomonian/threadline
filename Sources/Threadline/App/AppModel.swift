@@ -108,8 +108,8 @@ final class AppModel {
     private(set) var sessionContinuity: SessionContinuitySummary?
     private(set) var sessionContinuityError: String?
     private(set) var isStoppingSessionContinuity = false
-    /// Adds files to Claude Code's own history, so it stays off until the user
-    /// turns it on.
+    /// Adds files to the histories of Claude Code and Codex, so it stays off
+    /// until the user turns it on.
     private(set) var continuesSessions = UserDefaults.standard.bool(forKey: AppModel.continuesSessionsKey)
     private(set) var recoverableAction: RecoverableAction?
     @ObservationIgnored let ingestionPresentation = IngestionPresentation()

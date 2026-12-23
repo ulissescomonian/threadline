@@ -15,9 +15,19 @@ let package = Package(
         .systemLibrary(
             name: "CSQLite"
         ),
+        // Decoder only: Codex compacts its idle sessions with Zstandard, which
+        // macOS cannot read by itself.
+        .target(
+            name: "CZstd",
+            path: "Sources/CZstd",
+            exclude: ["LICENSE", "README.md"],
+            sources: ["lib"],
+            publicHeadersPath: "include",
+            cSettings: [.define("ZSTD_DISABLE_ASM", to: "1"), .define("ZSTD_NO_TRACE", to: "1")]
+        ),
         .target(
             name: "ConversationCore",
-            dependencies: ["CSQLite"],
+            dependencies: ["CSQLite", "CZstd"],
             path: "Sources/ConversationCore"
         ),
         .target(

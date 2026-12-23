@@ -125,31 +125,85 @@ final class SessionContinuityTests: XCTestCase {
         XCTAssertEqual(try book.messages(session), ["a"])
     }
 
+    func testCodexSessionsMoveBesideClaudeSessionsEvenAfterCodexCompactsThem() async throws {
+        let mini = try Mac("mini", self), book = try Mac("book", self)
+        let compacted = "019a0000-0000-7000-8000-000000000001", open = "019a0000-0000-7000-8000-000000000002"
+        try mini.write(session, ["a"], at: start)
+        try mini.writeCodex(compacted, ["one"], at: start, isCompacted: true)
+        try mini.writeCodex(open, ["two"], at: start)
+
+        let shared = try await mini.run()
+        XCTAssertEqual(shared.sharedCount, 3)
+        let received = try await book.run()
+        XCTAssertEqual(received.updatedCount, 3)
+        XCTAssertEqual(received.sharedCount, 0)
+        XCTAssertEqual(try book.messages(session), ["a"])
+        XCTAssertEqual(try book.codexMessages(compacted), ["one"])
+
+        // Continued on the other Mac, while this one still has the compacted file.
+        try book.writeCodex(compacted, ["one", "reply"], at: start.addingTimeInterval(600))
+        _ = try await book.run()
+        let returned = try await mini.run()
+        XCTAssertEqual(returned.updatedCount, 1)
+        XCTAssertEqual(try mini.codexMessages(compacted), ["one", "reply"])
+
+        // Compacting changes the file, not the session, so nothing is sent again.
+        try mini.writeCodex(open, ["two"], at: start.addingTimeInterval(1), isCompacted: true)
+        let before = try mini.sharedBlocks()
+        for _ in 0..<2 {
+            let miniAgain = try await mini.run(), bookAgain = try await book.run()
+            XCTAssertEqual(miniAgain.updatedCount + bookAgain.updatedCount, 0)
+        }
+        XCTAssertEqual(try mini.sharedBlocks(), before)
+    }
+
+    func testAMacWithoutCodexKeepsWaitingForItsSessions() async throws {
+        let mini = try Mac("mini", self), book = try Mac("book", self, usesCodex: false)
+        try mini.writeCodex(session, ["one"], at: start)
+        _ = try await mini.run()
+        let waiting = try await book.run()
+        XCTAssertEqual(waiting.receivedCount, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: book.codexSessions.path))
+        try FileManager.default.createDirectory(at: book.codexSessions, withIntermediateDirectories: true)
+        let received = try await book.run()
+        XCTAssertEqual(received.receivedCount, 1)
+    }
+
     private struct Mac {
         let projects: URL
+        let codexSessions: URL
         let mirror: FolderTranscriptMirror
         let continuity: SessionContinuity
 
-        init(_ id: String, _ test: SessionContinuityTests, usesClaude: Bool = true) throws {
+        init(_ id: String, _ test: SessionContinuityTests, usesClaude: Bool = true, usesCodex: Bool = true) throws {
             let home = test.root.appending(path: id, directoryHint: .isDirectory)
             let support = home.appending(path: "support", directoryHint: .isDirectory)
             projects = home.appending(path: "claude/projects", directoryHint: .isDirectory)
             try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+            codexSessions = home.appending(path: "codex/sessions", directoryHint: .isDirectory)
+            if usesClaude, usesCodex {
+                try FileManager.default.createDirectory(at: codexSessions, withIntermediateDirectories: true)
+            }
+            space = test.folder
             if usesClaude { try FileManager.default.createDirectory(at: projects, withIntermediateDirectories: true) }
             mirror = try FolderTranscriptMirror(
                 rootURL: test.folder, manifest: test.manifest, currentDeviceID: id, keyData: test.key
             )
             continuity = SessionContinuity(
                 mirror: mirror,
-                files: ClaudeSessionFiles(
-                    claudeHomeURL: home.appending(path: "claude"), homeDirectoryURL: URL(filePath: "/Users/\(id)")
-                ),
+                providers: [
+                    ClaudeSessionFiles(
+                        claudeHomeURL: home.appending(path: "claude"), homeDirectoryURL: URL(filePath: "/Users/\(id)")
+                    ),
+                    CodexSessionFiles(codexHomeURL: home.appending(path: "codex")),
+                ],
                 applicationSupportURL: support
             )
             folder = projects.appending(path: "-Users-\(id)-work", directoryHint: .isDirectory)
         }
 
         private let folder: URL
+        private let space: URL
 
         func run(immediately: Bool = false) async throws -> SessionContinuitySummary {
             try await continuity.run(devices: ["mini", "book"].map {
@@ -178,6 +232,50 @@ final class SessionContinuityTests: XCTestCase {
             }
             try handle.close()
             try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url(session).path)
+        }
+
+        func writeCodex(
+            _ session: String, _ messages: [String], at date: Date, isCompacted: Bool = false
+        ) throws {
+            var content = Data("""
+            {"type":"session_meta","payload":{"id":"\(session)","source":"cli","cwd":"/work"}}
+
+            """.utf8)
+            for message in messages {
+                content.append(Data("""
+                {"type":"event_msg","payload":{"type":"user_message","message":"\(message)"}}
+
+                """.utf8))
+            }
+            let plain = codexURL(session), compacted = plain.appendingPathExtension("zst")
+            try FileManager.default.createDirectory(at: plain.deletingLastPathComponent(), withIntermediateDirectories: true)
+            for url in [plain, compacted] { try? FileManager.default.removeItem(at: url) }
+            if isCompacted {
+                // One frame with a single uncompressed block.
+                var frame = Data([0x28, 0xB5, 0x2F, 0xFD, 0xA0])
+                withUnsafeBytes(of: UInt32(content.count).littleEndian) { frame.append(contentsOf: $0) }
+                withUnsafeBytes(of: (UInt32(content.count) << 3 | 1).littleEndian) { frame.append(contentsOf: $0.prefix(3)) }
+                content = frame + content
+            }
+            let url = isCompacted ? compacted : plain
+            try content.write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        }
+
+        func codexMessages(_ session: String) throws -> [String] {
+            try String(contentsOf: codexURL(session), encoding: .utf8).split(separator: "\n").compactMap {
+                let value = try JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
+                return (value?["payload"] as? [String: Any])?["message"] as? String
+            }
+        }
+
+        func sharedBlocks() throws -> Set<String> {
+            let files = FileManager.default.enumerator(at: space, includingPropertiesForKeys: nil)?.allObjects as? [URL]
+            return Set((files ?? []).filter { $0.pathExtension == "tlblock" }.map(\.lastPathComponent))
+        }
+
+        private func codexURL(_ session: String) -> URL {
+            codexSessions.appending(path: "2026/12/20/rollout-2026-12-20T10-00-00-\(session).jsonl")
         }
 
         func remove(_ session: String) throws { try FileManager.default.removeItem(at: url(session)) }

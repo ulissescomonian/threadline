@@ -1,7 +1,7 @@
 import SwiftUI
 import ThreadlineRuntime
 
-/// Lets the user resume recent Claude Code sessions on any connected Mac.
+/// Lets the user resume recent Claude Code and Codex sessions on any connected Mac.
 struct SessionContinuityView: View {
     let model: AppModel
     @State private var confirmation: Confirmation?
@@ -41,7 +41,7 @@ struct SessionContinuityView: View {
             case .enable:
                 Alert(
                     title: Text("Continue Sessions on Another Mac?"),
-                    message: Text("Threadline will share an encrypted copy of your Claude Code sessions from the last 30 days, and add sessions from your other Macs to Claude Code here. Existing messages are never changed. If both Macs continue the same session, you keep both versions. Turn this on on each Mac."),
+                    message: Text("Threadline will share an encrypted copy of your Claude Code and Codex sessions from the last 30 days, and add sessions from your other Macs to the same apps here. Existing messages are never changed. If both Macs continue the same session, you keep both versions. Turn this on on each Mac."),
                     primaryButton: .default(Text("Turn On")) { change(to: true) },
                     secondaryButton: .cancel()
                 )
@@ -66,7 +66,7 @@ struct SessionContinuityStatus: Equatable {
 
     init(summary: SessionContinuitySummary?, isEnabled: Bool, error: String?) {
         guard isEnabled || error != nil else {
-            detail = "Resume recent Claude Code sessions from your other Macs with claude --resume."
+            detail = "Resume recent Claude Code and Codex sessions from your other Macs."
             return
         }
         if let error {

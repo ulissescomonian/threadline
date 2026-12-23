@@ -330,7 +330,10 @@ public actor ApplicationServices {
                         rootURL: folder.access.url, manifest: folder.manifest,
                         currentDeviceID: deviceID, keyData: folder.keyData
                     ),
-                    files: ClaudeSessionFiles(claudeHomeURL: configuration.claudeHomeURL),
+                    providers: [
+                        ClaudeSessionFiles(claudeHomeURL: configuration.claudeHomeURL),
+                        CodexSessionFiles(codexHomeURL: configuration.codexHomeURL),
+                    ],
                     applicationSupportURL: configuration.applicationSupportURL
                 )
             }
@@ -1035,7 +1038,7 @@ public actor ApplicationServices {
     /// without a folder sync space or while a synchronization is running.
     ///
     /// The caller is responsible for the user's consent, because this adds
-    /// sessions from other Macs to Claude Code's own history.
+    /// sessions from other Macs to the histories of Claude Code and Codex.
     public func continueSessions(immediately: Bool) async throws -> SessionContinuitySummary? {
         guard let sessionContinuity, !syncInProgress else { return nil }
         let syncLease = try SyncRunLease(

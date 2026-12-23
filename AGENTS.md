@@ -12,6 +12,8 @@ histories remain the authoritative originals.
 ## Architecture
 
 - `Sources/ProviderKit`: bounded discovery and parsing of provider histories.
+- `Sources/CZstd`: unmodified Zstandard decoder; update it only as its README
+  describes.
 - `Sources/ConversationCore`: models, SQLite/FTS5, blobs, encryption, devices,
   manifests, and folder transports.
 - `Sources/ThreadlineRuntime`: application composition, ingestion, sync,
@@ -117,15 +119,21 @@ validation for both unchanged libraries and a changing selected conversation.
 ## Synchronization and security
 
 - Provider histories are read-only, with one opt-in exception: **Continue on
-  Another Mac**. It shares encrypted copies of recent Claude Code sessions and
-  adds the ones received. It may only create a session file, or append missing
-  lines to one that has been quiet for 10 minutes and is contained in the
-  received version. Never rewrite, move, or delete existing provider content.
+  Another Mac**. It shares encrypted copies of recent Claude Code and Codex
+  sessions and adds the ones received. It may only create a session file, or
+  append missing lines to one that has been quiet for 10 minutes and is contained
+  in the received version. Never rewrite, move, or delete existing provider
+  content.
+- Codex keeps the file of an open session open and compacts idle ones to
+  `.jsonl.zst`. Never touch a file another process has open. Continue a compacted
+  session with a plain file beside it, which Codex prefers, and leave the
+  compacted one alone. Never open or change Codex's own databases.
 - When two Macs continue the same session, keep both versions: the local file
   stays untouched and the other one becomes a separate session. Never bring back
   a session the user removed from a Mac.
-- Validate every received location. Accept only a project folder and a session
-  identifier, never follow symlinks, and never create the provider's own folder.
+- Validate every received location. Accept only a project folder (Claude Code) or
+  a date folder (Codex) and a session identifier, never follow symlinks, and
+  never create the provider's own folder.
 - Share original sessions as content-named blocks so growth uploads only the
   tail. Write the index before removing blocks, touch only this device's
   namespace, limit uploads per run, and drop sessions older than 30 days.

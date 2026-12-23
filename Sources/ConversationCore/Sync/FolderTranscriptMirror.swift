@@ -181,21 +181,20 @@ public actor FolderTranscriptMirror {
             ) else { throw ThreadlineError.unavailable("A shared session could not be prepared.") }
             let output = try FileHandle(forWritingTo: destination)
             defer { try? output.close() }
-            let local = localCopy.flatMap { try? FileHandle(forReadingFrom: $0) }
-            defer { try? local?.close() }
-            var offset: UInt64 = 0
+            // Versions share their beginning, so the first different block
+            // ends what the local copy can provide.
+            var local = localCopy.flatMap { try? SessionFileReader(url: $0) }
             for chunk in transcript.chunks {
                 try Task.checkCancellation()
                 try autoreleasepool {
-                    var content: Data?
-                    if let local, (try? local.seek(toOffset: offset)) != nil,
-                       let candidate = try? local.read(upToCount: chunk.byteCount),
+                    if let candidate = try? local?.read(upToCount: chunk.byteCount),
                        candidate.count == chunk.byteCount, self.name(for: candidate) == chunk.name {
-                        content = candidate
+                        try output.write(contentsOf: candidate)
+                    } else {
+                        local = nil
+                        try output.write(contentsOf: self.readChunk(chunk, in: directory))
                     }
-                    try output.write(contentsOf: try content ?? self.readChunk(chunk, in: directory))
                 }
-                offset += UInt64(chunk.byteCount)
             }
         }
     }
@@ -208,8 +207,7 @@ public actor FolderTranscriptMirror {
         guard source.byteCount > 0, source.byteCount <= Self.maximumTranscriptByteCount else { return nil }
         let directory = directoryURL(deviceID: currentDeviceID)
         try FolderSyncFileSystem.ensureDirectory(directory)
-        let handle = try FileHandle(forReadingFrom: source.url)
-        defer { try? handle.close() }
+        let reader = try SessionFileReader(url: source.url)
         var chunks: [MirroredTranscript.Chunk] = []
         var total: Int64 = 0
         var written: Int64 = 0
@@ -218,7 +216,8 @@ public actor FolderTranscriptMirror {
             try Task.checkCancellation()
             try autoreleasepool {
                 let wanted = Int(min(Int64(Self.chunkByteCount), source.byteCount - total))
-                guard wanted > 0, var content = try handle.read(upToCount: wanted), !content.isEmpty else {
+                var content = wanted > 0 ? try reader.read(upToCount: wanted) : Data()
+                guard !content.isEmpty else {
                     reachedEnd = true
                     return
                 }

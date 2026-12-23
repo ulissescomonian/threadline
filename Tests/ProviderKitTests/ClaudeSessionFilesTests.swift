@@ -109,7 +109,7 @@ final class ClaudeSessionFilesTests: XCTestCase {
 
     private func integrate(
         _ content: String, relativePath: String? = nil, wasRemoved: Bool = false
-    ) throws -> ClaudeSessionFiles.Outcome {
+    ) throws -> SessionIntegration {
         let remote = root.appending(path: "remote")
         try Data(content.utf8).write(to: remote)
         let known = Dictionary(uniqueKeysWithValues: files.sessions().map { ($0.sessionID, $0.url) })

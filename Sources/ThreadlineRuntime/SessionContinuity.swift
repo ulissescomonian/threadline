@@ -21,7 +21,8 @@ public struct SessionContinuitySummary: Sendable, Hashable {
     public init() {}
 }
 
-/// Keeps recent Claude Code sessions resumable on every Mac of a sync space.
+/// Keeps recent Claude Code and Codex sessions resumable on every Mac of a sync
+/// space.
 ///
 /// Received sessions are handled first, so a continuation made elsewhere is
 /// part of the local file before this Mac shares it again.
@@ -47,19 +48,19 @@ public actor SessionContinuity {
     private static let logger = Logger(subsystem: "com.ulisses.threadline", category: "sessions")
 
     private let mirror: FolderTranscriptMirror
-    private let files: ClaudeSessionFiles
+    private let providers: [any SessionFiles]
     private let stateURL: URL
     private let workURL: URL
     private let now: @Sendable () -> Date
 
     public init(
         mirror: FolderTranscriptMirror,
-        files: ClaudeSessionFiles,
+        providers: [any SessionFiles],
         applicationSupportURL: URL,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.mirror = mirror
-        self.files = files
+        self.providers = providers
         self.now = now
         stateURL = applicationSupportURL.appending(path: "session-continuity.json")
         workURL = applicationSupportURL.appending(path: "Sessions.partial", directoryHint: .isDirectory)
@@ -70,18 +71,27 @@ public actor SessionContinuity {
         immediately: Bool,
         maximumUploadByteCount: Int64 = SessionContinuity.defaultUploadBudget
     ) async throws -> SessionContinuitySummary {
-        guard files.isAvailable else { return SessionContinuitySummary() }
+        let providers = providers.filter(\.isAvailable)
+        guard !providers.isEmpty else { return SessionContinuitySummary() }
         var state = try loadState()
         var summary = SessionContinuitySummary()
         try? FileManager.default.removeItem(at: workURL)
         defer { try? FileManager.default.removeItem(at: workURL) }
 
-        let files = files
-        let found = await offload { files.sessions() }
-        state.known.formUnion(found.map(\.sessionID))
-        try await receive(from: devices, found: found, state: &state, summary: &summary)
+        let oldest = now().addingTimeInterval(-Self.sharingWindow)
+        var destinations: [ProviderKind: Destination] = [:]
+        for files in providers {
+            let inventory = await offload { files.inventory(since: oldest) }
+            state.known.formUnion(inventory.locations.keys)
+            state.known.formUnion(inventory.archivedIDs)
+            destinations[files.provider] = Destination(files: files, locations: inventory.locations)
+        }
+        try await receive(from: devices, into: &destinations, oldest: oldest, state: &state, summary: &summary)
         try saveState(state)
-        try await share(state: state, immediately: immediately, budget: maximumUploadByteCount, summary: &summary)
+        try await share(
+            providers, state: state, oldest: oldest, immediately: immediately,
+            budget: maximumUploadByteCount, summary: &summary
+        )
         summary.receivedCount = state.received.count
         Self.logger.info(
             "Sessions: shared=\(summary.sharedCount, privacy: .public), pending=\(summary.pendingCount, privacy: .public), received=\(summary.receivedCount, privacy: .public), updated=\(summary.updatedCount, privacy: .public), inUse=\(summary.inUseCount, privacy: .public), waiting=\(summary.waitingForDownloadCount, privacy: .public)"
@@ -97,33 +107,39 @@ public actor SessionContinuity {
 
     // MARK: Receiving
 
+    private struct Destination {
+        let files: any SessionFiles
+        var locations: [String: URL]
+    }
+
     private func receive(
         from devices: [RegisteredDevice],
-        found: [TranscriptSource],
+        into destinations: inout [ProviderKind: Destination],
+        oldest: Date,
         state: inout State,
         summary: inout SessionContinuitySummary
     ) async throws {
         let active = devices.filter { !$0.isRetired }
         let names = Dictionary(active.map { ($0.id, $0.displayName) }, uniquingKeysWith: { first, _ in first })
-        var locations = Dictionary(found.map { ($0.sessionID, $0.url) }, uniquingKeysWith: { first, _ in first })
-        let oldest = now().addingTimeInterval(-Self.sharingWindow)
         for remote in await mirror.remoteTranscripts(deviceIDs: active.map(\.id)) {
             let recent = remote.transcripts
-                .filter { $0.provider == .claude && $0.modifiedAt >= oldest }
+                .filter { $0.modifiedAt >= oldest }
                 .sorted { $0.modifiedAt > $1.modifiedAt }
             for transcript in recent {
                 try Task.checkCancellation()
+                // Waits until the provider is used on this Mac.
+                guard let destination = destinations[transcript.provider] else { continue }
                 let key = "\(remote.deviceID)|\(transcript.sessionID)"
                 let version = Self.version(of: transcript)
                 guard state.handled[key] != version else { continue }
-                let incoming = ClaudeSessionFiles.Incoming(
+                let incoming = IncomingSession(
                     sessionID: transcript.sessionID, relativePath: transcript.relativePath,
                     modifiedAt: transcript.modifiedAt, deviceID: remote.deviceID,
                     deviceName: Self.versionLabel(for: names[remote.deviceID])
                 )
-                let outcome: ClaudeSessionFiles.Outcome
+                let outcome: SessionIntegration
                 do {
-                    outcome = try await integrate(transcript, incoming, locations: locations, known: state.known)
+                    outcome = try await integrate(transcript, incoming, into: destination, known: state.known)
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch ThreadlineError.invalidPayload {
@@ -142,7 +158,7 @@ public actor SessionContinuity {
                 case .unchanged, .removedHere:
                     break
                 case .installed(let session), .extended(let session), .keptBoth(let session):
-                    locations[session.sessionID] = session.url
+                    destinations[transcript.provider]?.locations[session.sessionID] = session.url
                     state.known.insert(session.sessionID)
                     state.received[session.sessionID] = session.byteCount
                     summary.updatedCount += 1
@@ -156,10 +172,12 @@ public actor SessionContinuity {
 
     private func integrate(
         _ transcript: MirroredTranscript,
-        _ incoming: ClaudeSessionFiles.Incoming,
-        locations: [String: URL],
+        _ incoming: IncomingSession,
+        into destination: Destination,
         known: Set<String>
-    ) async throws -> ClaudeSessionFiles.Outcome {
+    ) async throws -> SessionIntegration {
+        let files = destination.files
+        let locations = destination.locations
         let local = locations[transcript.sessionID]
         if local == nil, known.contains(transcript.sessionID) { return .removedHere }
         try FileManager.default.createDirectory(
@@ -168,7 +186,6 @@ public actor SessionContinuity {
         let copy = workURL.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: copy) }
         try await mirror.assemble(transcript, from: incoming.deviceID, localCopy: local, to: copy)
-        let files = files
         let quietSince = now().addingTimeInterval(-Self.quietInterval)
         return try await offload {
             try files.integrate(
@@ -181,19 +198,21 @@ public actor SessionContinuity {
     // MARK: Sharing
 
     private func share(
-        state: State, immediately: Bool, budget: Int64, summary: inout SessionContinuitySummary
+        _ providers: [any SessionFiles], state: State, oldest: Date, immediately: Bool,
+        budget: Int64, summary: inout SessionContinuitySummary
     ) async throws {
-        let files = files
         let date = now()
-        let oldest = date.addingTimeInterval(-Self.sharingWindow)
         // Receiving may have just added or continued some of them.
-        let local = await offload { files.sessions() }.filter { $0.modifiedAt >= oldest }
+        var local: [(session: TranscriptSource, files: any SessionFiles)] = []
+        for files in providers {
+            local += await offload { files.inventory(since: oldest).recent }.map { ($0, files) }
+        }
         let previous = Dictionary(
             try await mirror.ownTranscripts().map { ($0.sessionID, $0) }, uniquingKeysWith: { first, _ in first }
         )
         var retained: [MirroredTranscript] = []
         var changed: [TranscriptSource] = []
-        for session in local.sorted(by: { $0.modifiedAt > $1.modifiedAt }) {
+        for (session, files) in local.sorted(by: { $0.session.modifiedAt > $1.session.modifiedAt }) {
             let shared = previous[session.sessionID]
             if let received = state.received[session.sessionID] {
                 let hasNews = session.byteCount <= received

@@ -46,6 +46,7 @@ cp "$ROOT_DIR/Resources/Info.plist" "$APP_DIR/Contents/Info.plist"
 cp "$ROOT_DIR/.build/Threadline.icns" "$APP_DIR/Contents/Resources/Threadline.icns"
 ditto "$ROOT_DIR/Sources/Threadline/Resources/ProviderIcons" \
     "$APP_DIR/Contents/Resources/ProviderIcons"
+cp "$ROOT_DIR/Sources/CZstd/LICENSE" "$APP_DIR/Contents/Resources/Zstandard-LICENSE.txt"
 
 cp "$BUILD_DIR/ThreadlineAgent" "$AGENT_DIR/Contents/MacOS/ThreadlineAgent"
 cp "$ROOT_DIR/Resources/Agent-Info.plist" "$AGENT_DIR/Contents/Info.plist"

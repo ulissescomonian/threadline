@@ -61,13 +61,18 @@ folders or places its live SQLite database in cloud storage.
 ### Continue on another Mac
 
 - optional: turn it on in **Settings → Sync** on each Mac
-- recent Claude Code sessions (30 days) appear in `claude --resume` on every Mac,
-  in the same project folder
+- recent Claude Code and Codex sessions (30 days) appear in `claude --resume` and
+  `codex resume` on every Mac, for the same project folder
 - only new content is uploaded when a session grows
 - if both Macs continue the same session, both versions are kept
 - open sessions wait until they have been quiet for 10 minutes
-- subagent transcripts and tool result attachments are not shared, and Codex
-  sessions are not supported yet
+- a Codex session that is still open in a terminal or app is never touched
+- sessions that Codex already compacted are shared and continued too
+- subagent transcripts, tool result attachments, and Codex side chats are not
+  shared
+- Codex keeps absolute project paths, so its sessions are listed under the same
+  project only when both Macs use the same path; otherwise use
+  `codex resume --all`
 
 ### Encrypted multi-Mac sync
 
@@ -615,4 +620,6 @@ for private paths or data.
 
 ## License
 
-Threadline is available under the [MIT License](LICENSE).
+Threadline is available under the [MIT License](LICENSE). It includes the decoder
+of [Zstandard](Sources/CZstd/README.md) under its
+[BSD license](Sources/CZstd/LICENSE).
