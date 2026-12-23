@@ -100,6 +100,11 @@ public actor ApplicationServices {
     private var runtimeIssues: [HealthIssue] = []
     private var syncInProgress = false
     private let receivePrefetchAllowed: @Sendable () -> Bool
+    private let stalledPullRetryDelays: [Duration]
+
+    /// About two minutes in total: cloud providers often withhold downloads for
+    /// a while after a burst, and then deliver the same files normally.
+    static let defaultStalledPullRetryDelays: [Duration] = [1, 2, 5, 10, 20, 30, 30, 30].map { .seconds($0) }
 
     private static let ingestionOverlap: TimeInterval = 2
     private static let syncKeyService = "com.ulisses.threadline.sync"
@@ -472,7 +477,8 @@ public actor ApplicationServices {
         receivePrefetchAllowed: @escaping @Sendable () -> Bool = {
             !ProcessInfo.processInfo.isLowPowerModeEnabled
                 && ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
-        }
+        },
+        stalledPullRetryDelays: [Duration]? = nil
     ) {
         self.store = store
         self.configuration = configuration
@@ -492,6 +498,7 @@ public actor ApplicationServices {
         )
         self.syncCursor = syncCursor
         self.receivePrefetchAllowed = receivePrefetchAllowed
+        self.stalledPullRetryDelays = stalledPullRetryDelays ?? Self.defaultStalledPullRetryDelays
     }
 
     @discardableResult
@@ -742,10 +749,9 @@ public actor ApplicationServices {
                 let hasUnreadRemoteItems = (pulled.remainingItemCount ?? 0) > 0
                     || (pulled.remainingByteCount ?? 0) > 0
                 if pulled.envelopes.isEmpty, hasUnreadRemoteItems {
-                    stalledPullAttempts += 1
-                    guard stalledPullAttempts < 3 else {
+                    guard stalledPullAttempts < stalledPullRetryDelays.count else {
                         throw ThreadlineError.unavailable(
-                            "Remote synchronization items remain, but Threadline could not read the next item."
+                            "\(transportDisplayName) stopped delivering files before everything arrived. What was received is saved, and Threadline will try again."
                         )
                     }
                     await onProgress(SyncProgress(
@@ -762,7 +768,8 @@ public actor ApplicationServices {
                         activity: "Waiting to retry an unavailable remote item",
                         startedAt: startedAt
                     ))
-                    try await Task.sleep(for: .milliseconds(250 * stalledPullAttempts))
+                    try await Task.sleep(for: stalledPullRetryDelays[stalledPullAttempts])
+                    stalledPullAttempts += 1
                     let retryCursor = syncCursor
                     group.addTask {
                         try await Self.readSyncPage(transport: receiveTransport, cursor: retryCursor)

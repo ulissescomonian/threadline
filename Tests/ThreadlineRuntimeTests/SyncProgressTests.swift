@@ -102,14 +102,15 @@ final class SyncProgressTests: XCTestCase {
             transport: transport,
             deviceRegistry: registry,
             cloudKitAuthorized: true,
-            transportDisplayName: "OneDrive"
+            transportDisplayName: "OneDrive",
+            stalledPullRetryDelays: [.milliseconds(1), .milliseconds(1)]
         )
 
         do {
             try await services.syncNow()
             XCTFail("A stalled remote pull must fail before upload")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("could not read the next item"))
+            XCTAssertTrue(error.localizedDescription.contains("OneDrive stopped delivering files"))
         }
 
         let pullCount = await transport.pullCount()
@@ -120,6 +121,47 @@ final class SyncProgressTests: XCTestCase {
         XCTAssertTrue(acknowledgedIDs.isEmpty)
         let cursor = try await store.loadSyncCursor(transportIdentifier: transport.identifier)
         XCTAssertEqual(cursor, SyncCursor())
+    }
+
+    func testSyncWaitsForAProviderThatDeliversAgainAfterRefusingReads() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(
+            path: "ThreadlineRecoveringPullTests-\(UUID().uuidString)",
+            directoryHint: .isDirectory
+        )
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let transport = StalledProgressTransport(stalledPulls: 5)
+        let registry = ProgressReadyRegistry()
+        let services = ApplicationServices(
+            store: ProgressRecordingStore(pending: [progressEnvelope(id: "local-pending")]),
+            configuration: RuntimeConfiguration(
+                applicationSupportURL: root,
+                codexHomeURL: root.appending(path: "codex", directoryHint: .isDirectory),
+                claudeHomeURL: root.appending(path: "claude", directoryHint: .isDirectory)
+            ),
+            deviceID: registry.currentDeviceID,
+            providers: ProviderRegistry(adapters: [:]),
+            transport: transport,
+            deviceRegistry: registry,
+            cloudKitAuthorized: true,
+            transportDisplayName: "OneDrive",
+            stalledPullRetryDelays: Array(
+                repeating: .milliseconds(1),
+                count: ApplicationServices.defaultStalledPullRetryDelays.count
+            )
+        )
+
+        try await services.syncNow()
+
+        let pullCount = await transport.pullCount()
+        let pushCount = await transport.pushCount()
+        XCTAssertEqual(pullCount, 6)
+        XCTAssertEqual(pushCount, 1)
+        XCTAssertGreaterThanOrEqual(
+            ApplicationServices.defaultStalledPullRetryDelays.reduce(.zero, +),
+            .seconds(120)
+        )
     }
 
     func testReadAheadOverlapsApplicationAndProgressCountsConversationsSeparately() async throws {
@@ -354,12 +396,23 @@ private actor ProgressRecordingTransport: SyncTransport {
 
 private actor StalledProgressTransport: SyncTransport {
     nonisolated let identifier = "stalled-progress-transport"
+    private let stalledPulls: Int
     private var pulls = 0
     private var pushes = 0
+
+    init(stalledPulls: Int = .max) { self.stalledPulls = stalledPulls }
 
     func healthCheck() async -> Bool { true }
     func pull(since cursor: SyncCursor) async throws -> SyncPullResult {
         pulls += 1
+        guard pulls <= stalledPulls else {
+            return SyncPullResult(
+                envelopes: [],
+                cursor: SyncCursor(token: Data("recovered".utf8), updatedAt: Date()),
+                remainingItemCount: 0,
+                remainingByteCount: 0
+            )
+        }
         return SyncPullResult(
             envelopes: [],
             cursor: SyncCursor(token: Data("must-not-persist".utf8), updatedAt: Date()),

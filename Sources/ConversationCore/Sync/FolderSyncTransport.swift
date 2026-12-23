@@ -13,6 +13,7 @@ public actor FolderSyncTransport: SyncTransport {
     private let segmentDataReader: @Sendable (URL, Int) throws -> Data
     private let segmentReadExecutor: FolderSegmentReadExecutor
     private let readParallelism: @Sendable () -> Int
+    private var readThrottle = FolderReadThrottle()
     private var segmentInventories: [String: FolderSegmentInventory] = [:]
     private var cachedSegmentFileCount = 0
     /// Conversation identifiers already read from this Mac's own publication
@@ -189,7 +190,9 @@ public actor FolderSyncTransport: SyncTransport {
             var chunkStart = 0
             while chunkStart < device.sequences.count, !deviceBlocked, !reachedBatchLimit {
                 try Task.checkCancellation()
-                let parallelism = max(1, min(FolderSyncLimits.maximumConcurrentSegmentReads, readParallelism()))
+                let parallelism = readThrottle.parallelism(
+                    allowed: max(1, min(FolderSyncLimits.maximumConcurrentSegmentReads, readParallelism()))
+                )
                 var chunkEnd = chunkStart
                 var readBytes: Int64 = 0
                 let window = parallelism == 1 ? 1 : min(
@@ -213,6 +216,7 @@ public actor FolderSyncTransport: SyncTransport {
                     deviceHash: device.deviceHash,
                     parallelism: parallelism
                 )
+                readThrottle.record(outcomes, parallelism: parallelism)
                 for (sequence, outcome) in zip(
                     device.sequences[chunkStart..<chunkEnd],
                     outcomes
@@ -1771,6 +1775,36 @@ private extension FolderSyncLimits {
     static let segmentReadTimeout: TimeInterval = 45
     static let maximumSegmentFilesPerDevice = 1_000_000
     static let maximumPublicationMarkerBytes = 64 * 1_024
+}
+
+/// Cloud providers refuse downloads when too many placeholders are opened at
+/// once. Halving the reads after a refusal, and adding them back slowly, keeps a
+/// first download moving instead of repeating the same burst.
+private struct FolderReadThrottle {
+    private static let cleanReadsBeforeIncrease = 64
+    private var limit: Int?
+    private var cleanReadCount = 0
+
+    func parallelism(allowed: Int) -> Int {
+        max(1, min(allowed, limit ?? allowed))
+    }
+
+    mutating func record(_ outcomes: [FolderSequenceDecodeOutcome], parallelism: Int) {
+        let refused = outcomes.contains {
+            if case .transientFailure = $0 { return true }
+            return false
+        }
+        if refused {
+            limit = max(1, parallelism / 2)
+            cleanReadCount = 0
+            return
+        }
+        guard let current = limit else { return }
+        cleanReadCount += outcomes.count
+        guard cleanReadCount >= Self.cleanReadsBeforeIncrease else { return }
+        cleanReadCount = 0
+        limit = current >= FolderSyncLimits.maximumConcurrentSegmentReads ? nil : current + 1
+    }
 }
 
 enum FolderReadPolicy {

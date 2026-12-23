@@ -373,6 +373,38 @@ final class FolderSyncTransportTests: XCTestCase {
         XCTAssertEqual(FolderReadPolicy.maximumConcurrentReads(thermalState: .nominal, lowPowerMode: true, processorCount: 16), 2)
     }
 
+    func testRefusedReadsReduceParallelismUntilTheProviderRecovers() async throws {
+        let fixture = try FolderTransportFixture()
+        defer { fixture.cleanup() }
+        let writer = fixture.transport(deviceID: "writer-device")
+        let provider = RefusingSegmentProvider()
+        let reader = fixture.transport(deviceID: "reader-device") { url, maximumByteCount in
+            try provider.read(url: url, maximumByteCount: maximumByteCount)
+        }
+        let envelopes = (0..<240).map {
+            folderEnvelope(id: "item-\($0)", origin: "writer-device", byte: UInt8($0 % 251))
+        }
+        try await writer.push(Array(envelopes.prefix(40)))
+
+        var cursor = SyncCursor()
+        for _ in 0..<2 {
+            let refused = try await reader.pull(since: cursor)
+            XCTAssertTrue(refused.envelopes.isEmpty)
+            XCTAssertEqual(refused.remainingItemCount, 40)
+            cursor = refused.cursor
+        }
+
+        provider.startDelivering()
+        let resumed = try await reader.pull(since: cursor)
+        XCTAssertEqual(resumed.envelopes.map(\.id), envelopes.prefix(40).map(\.id))
+        XCTAssertEqual(provider.maximumActiveReads, 1, "A refused burst must not be repeated")
+
+        try await writer.push(Array(envelopes.dropFirst(40)))
+        let recovered = try await reader.pull(since: resumed.cursor)
+        XCTAssertEqual(recovered.envelopes.map(\.id), envelopes.dropFirst(40).map(\.id))
+        XCTAssertGreaterThan(provider.maximumActiveReads, 1, "Steady reads must speed up again")
+    }
+
     func testBlockedReadsTimeOutWithoutAdvancingCursorOrLeakingPastLimit() async throws {
         let fixture = try FolderTransportFixture()
         defer { fixture.cleanup() }
@@ -405,6 +437,30 @@ final class FolderSyncTransportTests: XCTestCase {
         let resumed = try await reader.pull(since: cursor)
         XCTAssertEqual(resumed.envelopes.map(\.id), [envelope.id])
         XCTAssertEqual(resumed.remainingItemCount, 0)
+    }
+}
+
+private final class RefusingSegmentProvider: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isDelivering = false
+    private var activeReads = 0
+    private var highestActiveReads = 0
+
+    var maximumActiveReads: Int { lock.withLock { highestActiveReads } }
+
+    func startDelivering() { lock.withLock { isDelivering = true } }
+
+    func read(url: URL, maximumByteCount: Int) throws -> Data {
+        let delivers = lock.withLock { () -> Bool in
+            guard isDelivering else { return false }
+            activeReads += 1
+            highestActiveReads = max(highestActiveReads, activeReads)
+            return true
+        }
+        guard delivers else { throw POSIXError(.ETIMEDOUT) }
+        defer { lock.withLock { activeReads -= 1 } }
+        Thread.sleep(forTimeInterval: 0.002)
+        return try Data(contentsOf: url)
     }
 }
 

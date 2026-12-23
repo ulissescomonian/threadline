@@ -132,6 +132,8 @@ validation for both unchanged libraries and a changing selected conversation.
   emptiness before mutation.
 - Sync publication must remain encrypted, bounded, atomic, idempotent, and safe
   for retry, partial downloads, delayed/out-of-order files, and conflicts.
+- When a provider refuses reads, lower the number of parallel reads and wait with
+  cancellable, growing delays before failing. Never skip the refused item.
 - Compress before encrypting, bound the expanded size, and keep the envelope
   identity independent of its format. Publish the compact format only when every
   active device in the registry can read it.

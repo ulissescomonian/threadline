@@ -521,6 +521,12 @@ while it is running. Confirm that **Sync Space** is connected in Health Center
 and that the provider has downloaded the selected folder. **Sync Now** requests
 the next attempt as soon as possible.
 
+The first sync of another Mac downloads the whole library. When the provider
+refuses downloads, Threadline opens fewer files at a time and waits about two
+minutes before reporting that it stopped delivering. Received conversations are
+kept, so the next attempt continues from there. If it persists, quit and reopen
+the provider's Mac app.
+
 ### Automatic reconciliation needs attention
 
 Open Health Center for the complete error. Fix folder availability, provider
