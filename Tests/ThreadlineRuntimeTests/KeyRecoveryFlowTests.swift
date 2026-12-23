@@ -72,6 +72,56 @@ final class KeyRecoveryFlowTests: XCTestCase {
         }
     }
 
+    func testChoosingTheParentFolderJoinsTheSpaceInsideIt() async throws {
+        let fixture = try RecoveryFixture()
+        defer { fixture.cleanup() }
+        let parent = fixture.syncFolder.appending(path: "Drive", directoryHint: .isDirectory)
+        let space = parent.appending(path: "Threadline Sync", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: parent.appending(path: "Threadline notes"), withIntermediateDirectories: true)
+        let keychain = InMemoryKeyMaterialStore()
+        let creator = SyncConfigurationStore(applicationSupportURL: fixture.creatorSupport, keyStore: keychain)
+        let created = try await creator.configure(
+            location: .oneDrive, intent: .create, folderURL: space, recoveryKey: nil, deviceID: "mac"
+        )
+
+        let rebuilt = SyncConfigurationStore(applicationSupportURL: fixture.joinerSupport, keyStore: keychain)
+        let hasKey = await rebuilt.hasSavedKey(forSpaceAt: parent)
+        XCTAssertTrue(hasKey)
+        let joined = try await rebuilt.configure(
+            location: .oneDrive, intent: .join, folderURL: parent, recoveryKey: "", deviceID: "mac"
+        )
+        XCTAssertEqual(joined.snapshot.syncSpaceID, created.snapshot.syncSpaceID)
+        XCTAssertEqual(joined.snapshot.folderDisplayName, "Threadline Sync")
+
+        // Two candidates are ambiguous, so nothing is guessed.
+        try FileManager.default.copyItem(at: space, to: parent.appending(path: "Threadline Copy"))
+        XCTAssertNil(SyncSpaceLocator.existingSpace(at: parent))
+        XCTAssertEqual(SyncSpaceLocator.existingSpace(at: space)?.lastPathComponent, "Threadline Sync")
+    }
+
+    func testJoiningAFolderWithoutASpaceExplainsWhatIsMissing() async throws {
+        let fixture = try RecoveryFixture()
+        defer { fixture.cleanup() }
+        try FileManager.default.createDirectory(at: fixture.syncFolder, withIntermediateDirectories: true)
+        let store = SyncConfigurationStore(
+            applicationSupportURL: fixture.joinerSupport, keyStore: InMemoryKeyMaterialStore()
+        )
+        let hasKey = await store.hasSavedKey(forSpaceAt: fixture.syncFolder)
+        XCTAssertFalse(hasKey)
+        do {
+            _ = try await store.configure(
+                location: .oneDrive, intent: .join, folderURL: fixture.syncFolder, recoveryKey: "", deviceID: "mac"
+            )
+            XCTFail("There is nothing to join here")
+        } catch {
+            XCTAssertEqual(error as? SyncConfigurationError, .spaceNotFound)
+            XCTAssertEqual(SyncSetupDiagnostics.code(for: error), "SyncConfigurationError.spaceNotFound")
+        }
+        // The log names the failure and never carries its details.
+        let detailed = SyncConfigurationError.bookmarkUnavailable("/Users/someone/private")
+        XCTAssertEqual(SyncSetupDiagnostics.code(for: detailed), "SyncConfigurationError.bookmarkUnavailable")
+    }
+
     func testWrongRecoveryKeyCannotReplaceOrJoinExistingSpace() async throws {
         let fixture = try RecoveryFixture()
         defer { fixture.cleanup() }

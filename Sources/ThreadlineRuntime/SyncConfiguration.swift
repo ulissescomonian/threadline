@@ -1,6 +1,7 @@
 import ConversationCore
 import CryptoKit
 import Foundation
+import OSLog
 import Security
 
 public enum SyncLocationKind: String, Codable, CaseIterable, Sendable, Hashable, Identifiable {
@@ -125,6 +126,7 @@ public actor SyncConfigurationStore {
     private static let maximumMigrationTotalBytes: Int64 = 64 * 1_024 * 1_024 * 1_024
     private static let migrationHashChunkBytes = 1 * 1_024 * 1_024
     private static let keyService = "com.ulisses.threadline.folder-sync"
+    private static let logger = Logger(subsystem: "com.ulisses.threadline", category: "sync-setup")
     private static let recoveryPrefix = "TL1-"
 
     private struct MigrationInventory: Equatable {
@@ -204,7 +206,9 @@ public actor SyncConfigurationStore {
             try disconnect()
             return SyncSetupResult(snapshot: .localOnly, recoveryKey: nil)
         }
-        let root = try validateFolder(folderURL, createIfMissing: intent == .create)
+        let root = try intent == .create
+            ? validateFolder(folderURL, createIfMissing: true)
+            : validateExistingSpace(folderURL)
         let access = ScopedFolderAccess(url: root)
 
         let keyData: Data
@@ -275,8 +279,8 @@ public actor SyncConfigurationStore {
         guard var stored = try loadStored() else {
             throw SyncConfigurationError.notConfigured
         }
+        let root = try validateExistingSpace(folderURL)
         let keyData = try loadKey(for: stored)
-        let root = try validateFolder(folderURL, createIfMissing: false)
         let access = ScopedFolderAccess(url: root)
         let manifest = try FolderSyncManifest.load(from: access.url, keyData: keyData)
         guard manifest.syncSpaceID == stored.syncSpaceID,
@@ -552,9 +556,11 @@ public actor SyncConfigurationStore {
     private func joinKey(recoveryKey: String?, folderURL: URL) throws -> Data {
         if let recoveryKey,
            !recoveryKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Self.logger.notice("Joining with a typed recovery key")
             return try Self.decodeRecoveryKey(recoveryKey)
         }
         let manifest = try FolderSyncManifest.load(from: folderURL, keyData: nil)
+        Self.logger.notice("Joining with the key saved in this Mac's Keychain")
         guard let saved = try keyStore.load(
             service: Self.keyService,
             account: keyAccount(manifest.syncSpaceID)
@@ -562,6 +568,21 @@ public actor SyncConfigurationStore {
             throw SyncConfigurationError.recoveryKeyRequired
         }
         return saved
+    }
+
+    /// Whether this Mac can join the space without a typed recovery key.
+    public func hasSavedKey(forSpaceAt folderURL: URL) -> Bool {
+        guard let root = SyncSpaceLocator.existingSpace(at: folderURL),
+              let manifest = try? FolderSyncManifest.load(from: root, keyData: nil) else { return false }
+        return keyStore.contains(service: Self.keyService, account: keyAccount(manifest.syncSpaceID))
+    }
+
+    private func validateExistingSpace(_ url: URL) throws -> URL {
+        let folder = try validateFolder(url, createIfMissing: false)
+        guard let space = SyncSpaceLocator.existingSpace(at: folder) else {
+            throw SyncConfigurationError.spaceNotFound
+        }
+        return space
     }
 
     private func loadKey(for stored: StoredSyncConfiguration) throws -> Data {
@@ -836,6 +857,7 @@ enum SyncConfigurationError: LocalizedError, Equatable {
     case notConfigured
     case invalidConfiguration
     case invalidFolder
+    case spaceNotFound
     case folderNotEmpty
     case bookmarkUnavailable(String)
     case recoveryKeyRequired
@@ -858,6 +880,8 @@ enum SyncConfigurationError: LocalizedError, Equatable {
             "The saved synchronization configuration is invalid."
         case .invalidFolder:
             "Choose a real folder rather than a file or symbolic link."
+        case .spaceNotFound:
+            "There is no Threadline sync space in this folder. Choose the folder that contains “manifest.json” and “devices”."
         case .folderNotEmpty:
             "Choose an empty folder when creating or migrating a Threadline sync space."
         case .bookmarkUnavailable(let detail):
@@ -865,7 +889,7 @@ enum SyncConfigurationError: LocalizedError, Equatable {
         case .recoveryKeyRequired:
             "Enter the recovery key created by the first Mac."
         case .invalidRecoveryKey:
-            "The recovery key is invalid."
+            "This is not a recovery key. A recovery key starts with “TL1-” and is not your Mac password."
         case .keyUnavailable:
             "The encryption key for this Threadline sync space is unavailable in Keychain."
         case .keyMismatch:
@@ -885,5 +909,20 @@ enum SyncConfigurationError: LocalizedError, Equatable {
         case .randomGenerationFailed:
             "macOS could not generate a secure recovery key."
         }
+    }
+}
+
+/// Names a setup failure for the system log without its message, which may
+/// contain a local path.
+public enum SyncSetupDiagnostics {
+    public static func code(for error: any Error) -> String {
+        if let error = error as? SyncConfigurationError {
+            return "SyncConfigurationError." + (Mirror(reflecting: error).children.first?.label ?? "\(error)")
+        }
+        if let error = error as? ThreadlineError {
+            return "ThreadlineError." + (Mirror(reflecting: error).children.first?.label ?? "other")
+        }
+        let error = error as NSError
+        return "\(error.domain) \(error.code)"
     }
 }

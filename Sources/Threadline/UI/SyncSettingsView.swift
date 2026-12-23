@@ -193,11 +193,16 @@ struct SyncSettingsView: View {
               selectedLocation != .local,
               let folder = SyncFolderPicker.chooseFolder(for: selectedLocation, intent: intent)
         else { return }
-        setupRequest = SyncSetupRequest(
-            location: selectedLocation,
-            intent: intent,
-            folderURL: folder
-        )
+        let location = selectedLocation
+        Task {
+            let hasSavedKey = intent == .join ? await model.hasSavedSyncKey(forSpaceAt: folder) : false
+            setupRequest = SyncSetupRequest(
+                location: location,
+                intent: intent,
+                folderURL: folder,
+                hasSavedKey: hasSavedKey
+            )
+        }
     }
 
     private func reconnect() {

@@ -7,6 +7,8 @@ struct SyncSetupRequest: Identifiable {
     let location: SyncLocationKind
     let intent: SyncSetupIntent
     let folderURL: URL
+    /// This Mac's Keychain already holds the key of the chosen space.
+    let hasSavedKey: Bool
 }
 
 struct SyncMigrationRequest: Identifiable {
@@ -46,8 +48,13 @@ enum SyncFolderPicker {
         panel.message = intent == .create
             ? "Choose where Threadline should create its encrypted sync space. The selected folder itself is never replaced."
             : "Select the existing Threadline sync folder shared by your other Mac."
-        panel.directoryURL = suggestedDirectory(for: location)
-        return panel.runModal() == .OK ? panel.url : nil
+        let suggested = suggestedDirectory(for: location)
+        panel.directoryURL = intent == .join
+            ? suggested.flatMap(SyncSpaceLocator.existingSpace(at:)) ?? suggested
+            : suggested
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        // Choosing the parent of the space means the space.
+        return intent == .join ? SyncSpaceLocator.existingSpace(at: url) ?? url : url
     }
 
     private static func suggestedDirectory(for location: SyncLocationKind) -> URL? {
@@ -86,6 +93,7 @@ struct SyncFolderSetupSheet: View {
     let onConfirm: (String?) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var recoveryKey = ""
+    @State private var usesAnotherKey = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -111,7 +119,18 @@ struct SyncFolderSetupSheet: View {
             }
             .font(.callout)
 
-            if request.intent == .join {
+            if request.intent == .join, request.hasSavedKey, !usesAnotherKey {
+                VStack(alignment: .leading, spacing: 7) {
+                    Label("This Mac already has the key for this space.", systemImage: "checkmark.seal.fill")
+                        .font(.callout.weight(.medium))
+                    Text("macOS may ask for your Mac password so Threadline can use it. Choose Always Allow.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("Use a Different Recovery Key…") { usesAnotherKey = true }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                }
+            } else if request.intent == .join {
                 VStack(alignment: .leading, spacing: 7) {
                     Text("Recovery key")
                         .font(.callout.weight(.medium))

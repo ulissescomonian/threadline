@@ -157,6 +157,7 @@ final class AppModel {
     /// Upper bound for maintenance inside one automatic run.
     private static let storageMaintenanceBudget = Duration.seconds(240)
 
+    private static let syncSetupLogger = Logger(subsystem: "com.ulisses.threadline", category: "sync-setup")
     private static let logger = Logger(
         subsystem: "com.ulisses.threadline",
         category: "automatic-reconciliation"
@@ -925,10 +926,16 @@ final class AppModel {
         folderURL: URL,
         recoveryKey: String?
     ) async {
-        guard let services, canChangeSyncConfiguration else { return }
+        guard let services, canChangeSyncConfiguration else {
+            // Leaving an earlier message on screen would describe the wrong problem.
+            Self.syncSetupLogger.notice("Setup not started: Threadline is busy")
+            syncConfigurationError = "Threadline is finishing an update. Try again in a moment."
+            return
+        }
         isChangingSyncConfiguration = true
         syncConfigurationError = nil
         latestRecoveryKey = nil
+        Self.syncSetupLogger.notice("Setup started: \(intent == .create ? "create" : "join", privacy: .public)")
         defer { isChangingSyncConfiguration = false }
         do {
             let result = try await services.configureFolderSync(
@@ -939,11 +946,24 @@ final class AppModel {
             )
             latestRecoveryKey = result.recoveryKey
             syncConfiguration = result.snapshot
+            Self.syncSetupLogger.notice("Setup saved")
             try await rebuildServicesAfterSyncChange()
+            Self.syncSetupLogger.notice("Setup finished")
         } catch {
+            logSyncSetupFailure(error)
             syncConfigurationError = error.localizedDescription
             syncConfiguration = await services.syncConfigurationSnapshot()
         }
+    }
+
+    func hasSavedSyncKey(forSpaceAt folderURL: URL) async -> Bool {
+        await services?.hasSavedKey(forSpaceAt: folderURL) ?? false
+    }
+
+    private func logSyncSetupFailure(_ error: any Error) {
+        Self.syncSetupLogger.error(
+            "Setup failed: \(SyncSetupDiagnostics.code(for: error), privacy: .public) \(error.localizedDescription, privacy: .private)"
+        )
     }
 
     func reconnectSyncFolder(_ folderURL: URL) async {
@@ -955,6 +975,7 @@ final class AppModel {
             syncConfiguration = try await services.reconnectSyncFolder(folderURL)
             try await rebuildServicesAfterSyncChange()
         } catch {
+            logSyncSetupFailure(error)
             syncConfigurationError = error.localizedDescription
         }
     }

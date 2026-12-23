@@ -324,7 +324,9 @@ Threadline records the exact folder authorized through the native picker.
 1. Install the same or a compatible Threadline build.
 2. Wait until the provider has downloaded the existing sync folder locally.
 3. Open **Settings → Sync**, choose the provider, and select **Join Existing**.
-4. Select the existing Threadline folder and enter its recovery key.
+4. Select the existing Threadline folder, or the folder that contains it, and
+   enter its recovery key. A Mac that already used this space reuses the key in
+   its Keychain instead.
 5. Leave Threadline running while automatic reconciliation imports and syncs.
 
 Participating computers appear in **Settings → Devices**, where they can be
@@ -339,7 +341,8 @@ renamed, refreshed, or cooperatively removed.
 ### Folder rules
 
 - Create requires an empty folder.
-- Join requires the existing folder and matching recovery key.
+- Join requires the existing folder and the matching recovery key, typed or
+  already saved in this Mac's Keychain.
 - Keep the folder downloaded and available locally while Threadline runs.
 - Do not edit files inside the sync space.
 - Do not select a provider history folder, repository, live database, or
@@ -530,6 +533,15 @@ the pending queue.
 Confirm that the cloud client is running, the folder is downloaded, and its
 volume is mounted. Open **Settings → Sync**, choose **Reconnect**, and select the
 same sync space. Reconnection validates the manifest and key fingerprint.
+
+### Joining or reconnecting a sync space fails
+
+The system log names each step and the exact failure, without paths or keys:
+
+```bash
+log show --last 30m --info --predicate \
+  'subsystem == "com.ulisses.threadline" AND category == "sync-setup"'
+```
 
 ### Another Mac rejects the recovery key
 

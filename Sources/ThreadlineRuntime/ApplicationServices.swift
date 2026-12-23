@@ -1072,6 +1072,10 @@ public actor ApplicationServices {
         )
     }
 
+    public func hasSavedKey(forSpaceAt folderURL: URL) async -> Bool {
+        await syncConfigurationStore.hasSavedKey(forSpaceAt: folderURL)
+    }
+
     public func reconnectSyncFolder(_ folderURL: URL) async throws -> SyncConfigurationSnapshot {
         try await syncConfigurationStore.reconnect(folderURL: folderURL)
     }

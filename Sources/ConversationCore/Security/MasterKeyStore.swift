@@ -3,8 +3,16 @@ import Security
 
 public protocol KeyMaterialStore: Sendable {
     func load(service: String, account: String) throws -> Data?
+    /// Whether an item exists. Never reads the key, so macOS asks nothing.
+    func contains(service: String, account: String) -> Bool
     func save(_ data: Data, service: String, account: String) throws
     func delete(service: String, account: String) throws
+}
+
+public extension KeyMaterialStore {
+    func contains(service: String, account: String) -> Bool {
+        (try? load(service: service, account: account)) != nil
+    }
 }
 
 public enum KeychainAccessGroupPolicy {
@@ -102,6 +110,12 @@ public struct KeychainKeyMaterialStore: KeyMaterialStore {
         self.synchronizable = synchronizable
         self.accessGroup = try accessGroup.map(KeychainAccessGroupPolicy.validated)
         self.client = client
+    }
+
+    public func contains(service: String, account: String) -> Bool {
+        var query = baseQuery(service: service, account: account)
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        return client.copyMatching(query).status == errSecSuccess
     }
 
     public func load(service: String, account: String) throws -> Data? {
