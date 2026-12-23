@@ -95,6 +95,15 @@ not overlap with another reconciliation, and requests received during an active
 run are coalesced into one follow-up run. **Sync Now** requests the next sync as
 soon as possible; it does not start a competing operation.
 
+Automatic runs upload a changed conversation once it has been quiet for 10
+minutes, or at most hourly while it stays active, because every upload carries
+the complete conversation. New conversations go out immediately, and **Sync
+Now** always sends everything that is waiting.
+
+When **Settings → Sync → Optimize** is on, the same automatic run removes the
+superseded versions this Mac published and compresses the remaining ones. It
+never touches provider histories or files published by another Mac.
+
 Automatic work is intentionally visually quiet. It does not show the manual
 import or sync spinners, and it publishes the refreshed library, selection, and
 detail together after durable work finishes. The visible conversation remains
@@ -109,7 +118,8 @@ prototype and is not the coordinator for the current automatic loop.
 
 Threadline separates connection health from queue state:
 
-- **Sidebar** shows **Waiting to sync** whenever the queue has pending objects.
+- **Sidebar** and the menu bar show **Saved on this Mac** while changes wait for
+  the next upload.
   It shows **Up to date** only when the connection is healthy and the queue is
   clear. Automatic failures appear as **Needs attention**.
 - **Menu bar** exposes the same state, pending-item count, **Sync Now**,

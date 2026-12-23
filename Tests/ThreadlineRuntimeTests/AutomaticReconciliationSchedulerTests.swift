@@ -4,6 +4,10 @@ import XCTest
 
 @MainActor
 final class AutomaticReconciliationSchedulerTests: XCTestCase {
+    func testSourceChangesUseTheDocumentedQuietPeriod() {
+        XCTAssertEqual(FileSystemEventMonitor.defaultDebounceInterval, 15)
+    }
+
     func testDefaultPolicyUsesFiveMinuteInterval() {
         XCTAssertEqual(
             AutomaticReconciliationScheduler.Policy().interval,

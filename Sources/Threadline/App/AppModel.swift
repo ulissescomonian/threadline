@@ -536,7 +536,11 @@ final class AppModel {
         guard !Task.isCancelled else { return }
         if case .cancelled = ingestionResult { return }
         let sourceChangeHasNoLocalWork: Bool
-        if trigger == .sourceChange, ingestion.committedConversationCount == 0 {
+        if syncConfiguration?.connectionState == .localOnly {
+            // Without a sync space there is nothing to reconcile remotely.
+            // Attempting it would report a permanent, meaningless failure.
+            sourceChangeHasNoLocalWork = true
+        } else if trigger == .sourceChange, ingestion.committedConversationCount == 0 {
             sourceChangeHasNoLocalWork = !(await hasPendingSyncWork(services))
         } else {
             sourceChangeHasNoLocalWork = false
@@ -842,6 +846,25 @@ final class AppModel {
             return
         }
         syncProgress = progress
+    }
+
+    /// Newest conversations for the menu bar, independent of the main window's
+    /// filter and search.
+    func menuConversations(matching query: String, limit: Int) async -> [ConversationSummary] {
+        guard let services else { return [] }
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (try? await services.store.listConversations(
+            query: text.isEmpty ? nil : text, provider: nil, favoritesOnly: false, limit: limit
+        )) ?? []
+    }
+
+    /// Shows one conversation in the main window, clearing any filter that
+    /// would hide it from the list.
+    func revealConversation(_ id: String) async {
+        if !searchText.isEmpty { searchText = "" }
+        if sidebarSelection != .all { sidebarSelection = .all }
+        await selectConversation(id)
+        await reloadCurrentView()
     }
 
     func toggleFavorite(_ conversation: ConversationSummary) async {

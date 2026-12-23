@@ -104,12 +104,14 @@ struct ConversationListView: View {
 
     private func conversationList(_ conversations: [ConversationSummary]) -> some View {
         List(selection: $model.selectedConversationID) {
-            ForEach(conversations) { conversation in
-                ConversationRow(
-                    conversation: conversation,
-                    onToggleFavorite: { Task { await model.toggleFavorite(conversation) } }
-                )
-                .tag(conversation.id)
+            if sortOrder == .recent {
+                ForEach(ConversationDateSection.sections(for: conversations)) { section in
+                    Section(section.title) {
+                        ForEach(section.conversations) { row($0, isGrouped: true) }
+                    }
+                }
+            } else {
+                ForEach(conversations) { row($0, isGrouped: false) }
             }
         }
         .listStyle(.inset)
@@ -117,6 +119,15 @@ struct ConversationListView: View {
             Task { await model.selectConversation(model.selectedConversationID) }
         }
         .accessibilityLabel("Conversations")
+    }
+
+    private func row(_ conversation: ConversationSummary, isGrouped: Bool) -> some View {
+        ConversationRow(
+            conversation: conversation,
+            isGrouped: isGrouped,
+            onToggleFavorite: { Task { await model.toggleFavorite(conversation) } }
+        )
+        .tag(conversation.id)
     }
 
     @ViewBuilder
@@ -293,44 +304,57 @@ private struct AutomaticReconciliationAttentionCard: View {
 
 private struct ConversationRow: View {
     let conversation: ConversationSummary
+    let isGrouped: Bool
     let onToggleFavorite: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                ProviderBadge(provider: conversation.provider, showName: false)
-                Text(conversation.title)
-                    .font(.headline)
-                    .lineLimit(2)
-                Spacer(minLength: 4)
-                Text(conversation.updatedAt, format: .relative(presentation: .numeric))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
+        HStack(alignment: .top, spacing: 10) {
+            ProviderIcon(provider: conversation.provider, size: 16)
+                .padding(.top, 1)
 
-            if !conversation.preview.isEmpty {
-                Text(conversation.preview)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-
-            HStack(spacing: 8) {
-                if let project = conversation.project {
-                    Label(project.displayName, systemImage: "folder")
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(conversation.title.threadlinePlainPreview)
+                        .font(.system(size: 13, weight: .semibold))
                         .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if conversation.isFavorite {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.yellow)
+                    }
+                    Text(conversation.updatedAt.threadlineListStamp(underDateHeading: isGrouped))
+                        .font(.system(size: 11))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
                 }
-                if conversation.messageCount > 0 {
-                    Label("\(conversation.messageCount)", systemImage: "bubble.left")
+
+                if !conversation.preview.isEmpty {
+                    Text(conversation.preview.threadlinePlainPreview)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 }
-                Spacer(minLength: 0)
-                StatusPill(availability: conversation.syncAvailability)
+
+                HStack(spacing: 6) {
+                    if let project = conversation.project {
+                        Text(project.displayName)
+                            .lineLimit(1)
+                    }
+                    if conversation.messageCount > 0 {
+                        Text("\(conversation.messageCount.formatted()) message\(conversation.messageCount == 1 ? "" : "s")")
+                    }
+                    Spacer(minLength: 0)
+                    if conversation.syncAvailability.needsMention {
+                        StatusPill(availability: conversation.syncAvailability)
+                    }
+                }
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
             }
-            .font(.caption2)
-            .foregroundStyle(.tertiary)
         }
-        .padding(.vertical, 7)
+        .padding(.vertical, 6)
         .contentShape(Rectangle())
         .contextMenu {
             Button(conversation.isFavorite ? "Remove from Favorites" : "Add to Favorites", systemImage: conversation.isFavorite ? "star.slash" : "star") {
@@ -344,6 +368,43 @@ private struct ConversationRow: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(conversation.title), \(conversation.provider.displayName), updated \(conversation.updatedAt.threadlineRelative)")
+    }
+}
+
+/// Date groups for a list already sorted by most recent activity.
+struct ConversationDateSection: Identifiable {
+    let title: String
+    let conversations: ArraySlice<ConversationSummary>
+    var id: String { title }
+
+    static func sections(
+        for conversations: [ConversationSummary],
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> [ConversationDateSection] {
+        let today = calendar.startOfDay(for: now)
+        func daysAgo(_ days: Int) -> Date { calendar.date(byAdding: .day, value: -days, to: today) ?? today }
+        let recent: [(title: String, start: Date)] = [
+            ("Today", today), ("Yesterday", daysAgo(1)), ("Previous 7 Days", daysAgo(7)), ("Previous 30 Days", daysAgo(30)),
+        ]
+        var sections: [ConversationDateSection] = []
+        var start = conversations.startIndex
+        while start < conversations.endIndex {
+            let date = conversations[start].updatedAt
+            let title: String
+            let lowerBound: Date
+            if let bucket = recent.first(where: { date >= $0.start }) {
+                (title, lowerBound) = bucket
+            } else {
+                // One boundary per month keeps this linear for large libraries.
+                lowerBound = calendar.dateInterval(of: .month, for: date)?.start ?? .distantPast
+                title = date.formatted(.dateTime.month(.wide).year().locale(.threadlineInterface))
+            }
+            let end = conversations[start...].firstIndex { $0.updatedAt < lowerBound } ?? conversations.endIndex
+            sections.append(ConversationDateSection(title: title, conversations: conversations[start..<end]))
+            start = end
+        }
+        return sections
     }
 }
 

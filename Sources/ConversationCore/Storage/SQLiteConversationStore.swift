@@ -465,6 +465,15 @@ public actor SQLiteConversationStore: ConversationStore {
         provider: ProviderKind?,
         favoritesOnly: Bool
     ) async throws -> [ConversationSummary] {
+        try await listConversations(query: query, provider: provider, favoritesOnly: favoritesOnly, limit: nil)
+    }
+
+    public func listConversations(
+        query: String?,
+        provider: ProviderKind?,
+        favoritesOnly: Bool,
+        limit: Int?
+    ) async throws -> [ConversationSummary] {
         var joins = " LEFT JOIN projects p ON p.id = c.project_id"
         var clauses: [String] = []
         var bindings: [SQLiteValue] = []
@@ -490,8 +499,10 @@ public actor SQLiteConversationStore: ConversationStore {
         if favoritesOnly { clauses.append("c.is_favorite = 1") }
 
         let whereClause = clauses.isEmpty ? "" : " WHERE " + clauses.joined(separator: " AND ")
+        if let limit { bindings.append(.integer(Int64(max(0, limit)))) }
         let rows = try database.rows(
-            Self.summarySelect + joins + whereClause + " ORDER BY c.updated_at DESC, c.id ASC",
+            Self.summarySelect + joins + whereClause + " ORDER BY c.updated_at DESC, c.id ASC"
+                + (limit == nil ? "" : " LIMIT ?"),
             bindings: bindings
         )
         return try rows.map(Self.decodeSummary)

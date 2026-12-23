@@ -64,6 +64,11 @@ struct SyncSettingsView: View {
                 onUseLocalOnly: { showsLocalOnlyConfirmation = true }
             )
 
+            if model.syncConfiguration?.connectionState == .ready,
+               model.syncConfiguration?.location == selectedLocation {
+                SyncStorageView(model: model)
+            }
+
             if let error = model.syncConfigurationError {
                 HStack(alignment: .top, spacing: 9) {
                     Image(systemName: "exclamationmark.triangle.fill")

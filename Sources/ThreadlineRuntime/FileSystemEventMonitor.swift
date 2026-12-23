@@ -34,6 +34,9 @@ public struct SourceFileSystemChanges: Sendable, Equatable {
 }
 
 public final class FileSystemEventMonitor: @unchecked Sendable {
+    /// Quiet period promised by the automatic reconciliation contract.
+    public static let defaultDebounceInterval: TimeInterval = 15
+
     private let paths: [String]
     private let queue: DispatchQueue
     private let debouncer: TrailingDebouncer
@@ -42,7 +45,7 @@ public final class FileSystemEventMonitor: @unchecked Sendable {
 
     public init(
         paths: [String],
-        debounceInterval: TimeInterval = 45,
+        debounceInterval: TimeInterval = FileSystemEventMonitor.defaultDebounceInterval,
         onChange: @escaping @Sendable (SourceFileSystemChanges) async -> Void
     ) {
         let queue = DispatchQueue(label: "com.ulisses.threadline.fsevents", qos: .utility)

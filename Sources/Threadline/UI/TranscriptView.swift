@@ -28,16 +28,19 @@ struct TranscriptView: View {
     }
 
     private func conversation(_ detail: ConversationDetail) -> some View {
-        ScrollViewReader { proxy in
+        let blocks = TranscriptBlock.blocks(for: detail.events)
+        return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ConversationHeader(
                         detail: detail,
                         onToggleFavorite: { Task { await model.toggleFavorite(detail.summary) } }
                     )
+                    .id(ConversationHeader.scrollID)
 
                     Divider()
-                        .padding(.vertical, 22)
+                        .padding(.top, 18)
+                        .padding(.bottom, 26)
 
                     if detail.events.isEmpty {
                         ContentUnavailableView(
@@ -48,12 +51,10 @@ struct TranscriptView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.top, 60)
                     } else {
-                        ForEach(detail.events) { event in
-                            TranscriptEventView(event: event)
-                                .id(event.id)
-                            if event.id != detail.events.last?.id {
-                                TimelineConnector()
-                            }
+                        ForEach(blocks) { block in
+                            TranscriptBlockView(block: block, provider: detail.summary.provider)
+                                .padding(.bottom, 22)
+                                .id(block.id)
                         }
                     }
 
@@ -67,227 +68,270 @@ struct TranscriptView: View {
                 .padding(.vertical, 28)
                 .frame(maxWidth: .infinity)
             }
-            .background(Color(nsColor: .textBackgroundColor).opacity(0.32))
+            .background(Color(nsColor: .textBackgroundColor))
             .onChange(of: detail.id) {
-                if let first = detail.events.first {
-                    proxy.scrollTo(first.id, anchor: .top)
-                }
+                proxy.scrollTo(ConversationHeader.scrollID, anchor: .top)
             }
         }
-        .navigationTitle(detail.summary.title)
+        .navigationTitle(detail.summary.title.threadlinePlainPreview)
     }
 }
 
 private struct ConversationHeader: View {
+    static let scrollID = "conversation-header"
+
     let detail: ConversationDetail
     let onToggleFavorite: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 14) {
-                ProviderBadge(provider: detail.summary.provider)
-                Spacer()
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 14) {
+                Text(detail.summary.title.threadlinePlainPreview)
+                    .font(.system(size: 24, weight: .semibold))
+                    .lineLimit(4)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
                 Button(action: onToggleFavorite) {
                     Image(systemName: detail.summary.isFavorite ? "star.fill" : "star")
+                        .font(.system(size: 15))
                         .foregroundStyle(detail.summary.isFavorite ? .yellow : .secondary)
+                        .contentTransition(.symbolEffect(.replace))
                 }
                 .buttonStyle(.plain)
                 .help(detail.summary.isFavorite ? "Remove from Favorites" : "Add to Favorites")
                 .accessibilityLabel(detail.summary.isFavorite ? "Remove from Favorites" : "Add to Favorites")
             }
 
-            Text(detail.summary.title)
-                .font(.system(size: 28, weight: .bold, design: .rounded))
-                .textSelection(.enabled)
-
-            if !detail.summary.preview.isEmpty {
-                Text(detail.summary.preview)
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-                    .lineSpacing(3)
-                    .textSelection(.enabled)
-            }
-
-            HStack(spacing: 8) {
-                if let project = detail.summary.project {
-                    KeyValuePill(icon: "folder", value: project.displayName)
+            HStack(spacing: 14) {
+                HStack(spacing: 5) {
+                    ProviderIcon(provider: detail.summary.provider, size: 13)
+                    Text(detail.summary.provider.displayName)
                 }
-                KeyValuePill(icon: "bubble.left.and.bubble.right", value: "\(detail.summary.messageCount) events")
-                KeyValuePill(icon: "arrow.triangle.branch", value: detail.branchID)
-                StatusPill(availability: detail.summary.syncAvailability)
+                if let project = detail.summary.project {
+                    Label(project.displayName, systemImage: "folder")
+                }
+                if detail.branchID != "main" {
+                    Label(detail.branchID, systemImage: "arrow.triangle.branch")
+                }
+                Text("Updated \(detail.summary.updatedAt.threadlineRelative)")
+                if detail.summary.status == .active || detail.summary.status == .divergent || detail.summary.status == .unavailable {
+                    Text(detail.summary.status.label)
+                        .foregroundStyle(detail.summary.status.tint)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: detail.summary.syncAvailability.symbolName)
+                    .foregroundStyle(detail.summary.syncAvailability.tint)
+                    .help(detail.summary.syncAvailability.explanation)
+                    .accessibilityLabel("Sync status: \(detail.summary.syncAvailability.label)")
             }
-
-            HStack(spacing: 16) {
-                Label("Updated \(detail.summary.updatedAt.threadlineRelative)", systemImage: "clock")
-                Label(detail.summary.status.label, systemImage: detail.summary.status == .active ? "bolt.fill" : "circle.fill")
-                    .foregroundStyle(detail.summary.status.tint)
-            }
-            .font(.caption)
+            .font(.callout)
             .foregroundStyle(.secondary)
+            .lineLimit(1)
         }
         .accessibilityElement(children: .contain)
     }
 }
 
-private struct TimelineConnector: View {
-    var body: some View {
-        Rectangle()
-            .fill(Color(nsColor: .separatorColor).opacity(0.55))
-            .frame(width: 1, height: 18)
-            .padding(.leading, 17)
-    }
-}
-
-private struct TranscriptEventView: View {
-    let event: ConversationEvent
+private struct TranscriptBlockView: View {
+    let block: TranscriptBlock
+    let provider: ProviderKind
 
     var body: some View {
-        switch event.kind {
-        case .userMessage, .assistantMessage, .systemMessage:
-            MessageEventView(event: event)
-        case .command, .toolCall, .toolResult, .fileChange, .diff, .attachment, .subagent:
-            CollapsibleEventView(event: event)
-        case .error:
-            CalloutEventView(event: event, tint: .red)
-        case .compaction, .lifecycle, .unknown:
-            CalloutEventView(event: event, tint: .secondary)
+        switch block {
+        case .message(let event): MessageEventView(event: event, provider: provider)
+        case .work(let run): WorkRunView(run: run)
+        case .notice(let event): NoticeEventView(event: event)
         }
     }
 }
 
 private struct MessageEventView: View {
     let event: ConversationEvent
+    let provider: ProviderKind
 
     private var isUser: Bool { event.role == .user }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            EventIcon(kind: event.kind, tint: isUser ? ThreadlineTheme.accent : .secondary)
-
-            VStack(alignment: .leading, spacing: 9) {
-                HStack {
-                    Text(event.kind.title)
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    Text(event.timestamp, format: .dateTime.hour().minute())
-                        .font(.caption)
-                        .foregroundStyle(.tertiary)
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                if !isUser, event.kind == .assistantMessage {
+                    ProviderIcon(provider: provider, size: 12)
                 }
-
-                RichText(text: event.text)
-                    .font(.body)
-                    .lineSpacing(4)
-                    .textSelection(.enabled)
+                Text(author)
+                    .font(.system(size: 12, weight: .semibold))
+                Text(event.timestamp, format: .dateTime.hour().minute())
+                    .font(.system(size: 12))
+                    .monospacedDigit()
+                    .foregroundStyle(.tertiary)
             }
-            .padding(15)
-            .background(isUser ? ThreadlineTheme.accent.opacity(0.075) : Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: ThreadlineTheme.cornerRadius))
-            .overlay {
-                RoundedRectangle(cornerRadius: ThreadlineTheme.cornerRadius)
-                    .strokeBorder(isUser ? ThreadlineTheme.accent.opacity(0.12) : Color.primary.opacity(0.06))
+            .foregroundStyle(.secondary)
+
+            RichText(text: event.text)
+                .font(.system(size: 14))
+                .lineSpacing(5)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        // Questions are the landmarks of a transcript; answers read as text.
+        .padding(isUser ? 16 : 0)
+        .background {
+            if isUser {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(ThreadlineTheme.accent.opacity(0.1))
             }
         }
+        .padding(.top, isUser ? 8 : 0)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(event.kind.title), \(event.timestamp.formatted(date: .omitted, time: .shortened))")
+        .accessibilityLabel("\(author), \(event.timestamp.formatted(date: .omitted, time: .shortened))")
+    }
+
+    private var author: String {
+        switch event.kind {
+        case .assistantMessage: provider.displayName
+        default: event.kind.title
+        }
     }
 }
 
-private struct CollapsibleEventView: View {
-    let event: ConversationEvent
+private struct WorkRunView: View {
+    let run: WorkRun
+    @State private var isExpanded = false
+    @State private var isHovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) { isExpanded.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .frame(width: 10)
+                    Text(run.title)
+                        .fontWeight(.medium)
+                    Text(run.toolNames)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    if let duration = run.formattedDuration {
+                        Text(duration)
+                            .monospacedDigit()
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .font(.system(size: 12))
+                .foregroundStyle(isHovering ? .primary : .secondary)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { isHovering = $0 }
+            .accessibilityLabel("\(run.title): \(run.toolNames)")
+            .accessibilityHint(isExpanded ? "Collapse" : "Expand to show details")
+
+            if isExpanded {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(run.steps) { step in
+                        WorkStepView(step: step)
+                        if step.id != run.steps.last?.id { Divider().padding(.leading, 34) }
+                    }
+                }
+                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.top, 6)
+                .transition(.opacity)
+            }
+        }
+    }
+}
+
+private struct WorkStepView: View {
+    let step: WorkRun.Step
     @State private var isExpanded = false
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            EventIcon(kind: event.kind, tint: tint)
-
-            DisclosureGroup(isExpanded: $isExpanded) {
-                VStack(alignment: .leading, spacing: 10) {
-                    EventBody(text: event.text, kind: event.kind)
-                    if !event.metadata.isEmpty {
-                        MetadataGrid(metadata: event.metadata)
-                    }
-                    HStack {
-                        Text(event.timestamp, format: .dateTime.hour().minute().second())
-                        Spacer()
-                        CopyButton(text: event.text)
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                }
-                .padding(.top, 12)
-            } label: {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(event.kind.title)
-                        .font(.subheadline.weight(.semibold))
-                    Text(summary)
-                        .font(.caption)
+        VStack(alignment: .leading, spacing: 0) {
+            Button { isExpanded.toggle() } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: step.action.kind.symbolName)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 14)
+                    Text(step.action.toolTitle)
+                        .font(.system(size: 12, weight: .medium))
+                    Text(step.action.toolSubject)
+                        .font(.system(size: 11.5, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 0)
                 }
+                .padding(.horizontal, 10)
+                .frame(height: 32)
+                .contentShape(Rectangle())
             }
-            .padding(13)
-            .background(tint.opacity(0.055), in: RoundedRectangle(cornerRadius: ThreadlineTheme.cornerRadius))
-            .overlay {
-                RoundedRectangle(cornerRadius: ThreadlineTheme.cornerRadius)
-                    .strokeBorder(tint.opacity(0.13))
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(step.action.toolTitle): \(step.action.toolSubject)")
+            .accessibilityHint(isExpanded ? "Collapse" : "Expand to show details")
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    detail(step.action, title: step.action.kind == .toolCall ? "Input" : nil)
+                    if let result = step.result { detail(result, title: "Output") }
+                }
+                .padding(.leading, 34)
+                .padding(.trailing, 10)
+                .padding(.bottom, 12)
             }
         }
-        .accessibilityLabel("\(event.kind.title): \(summary)")
-        .accessibilityHint("Expand to show details")
     }
 
-    private var tint: Color {
-        switch event.kind {
-        case .diff, .fileChange: .purple
-        case .command: .blue
-        case .subagent: .indigo
-        case .attachment: .orange
-        default: .secondary
+    @ViewBuilder
+    private func detail(_ event: ConversationEvent, title: String?) -> some View {
+        if !event.text.isEmpty {
+            HStack {
+                if let title { Text(title) }
+                Spacer()
+                CopyButton(text: event.text)
+            }
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+            EventBody(text: event.text, kind: event.kind)
         }
-    }
-
-    private var summary: String {
-        if let name = event.metadata["name"] ?? event.metadata["tool"] ?? event.metadata["path"] {
-            return name
-        }
-        return event.text.split(whereSeparator: \.isNewline).first.map(String.init) ?? "No details"
+        if !event.readableMetadata.isEmpty { MetadataGrid(entries: event.readableMetadata) }
     }
 }
 
-private struct CalloutEventView: View {
+private struct NoticeEventView: View {
     let event: ConversationEvent
-    let tint: Color
+
+    private var isError: Bool { event.kind == .error }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            EventIcon(kind: event.kind, tint: tint)
-            VStack(alignment: .leading, spacing: 6) {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: event.kind.symbolName)
+                .font(.system(size: 11))
+            VStack(alignment: .leading, spacing: 3) {
                 Text(event.kind.title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(tint)
+                    .font(.system(size: 12, weight: .medium))
                 if !event.text.isEmpty {
                     Text(event.text)
-                        .font(.callout)
+                        .font(.system(size: 12))
+                        .foregroundStyle(isError ? .primary : .secondary)
                         .textSelection(.enabled)
                 }
             }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(tint.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
         }
-    }
-}
-
-private struct EventIcon: View {
-    let kind: EventKind
-    let tint: Color
-
-    var body: some View {
-        Image(systemName: kind.symbolName)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(tint)
-            .frame(width: 34, height: 34)
-            .background(tint.opacity(0.12), in: Circle())
-            .accessibilityHidden(true)
+        .foregroundStyle(isError ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+        .padding(isError ? 12 : 0)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            if isError {
+                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(.red.opacity(0.08))
+            }
+        }
     }
 }
 
@@ -296,10 +340,10 @@ private struct EventBody: View {
     let kind: EventKind
 
     var body: some View {
-        if kind == .command || kind == .diff || kind == .toolResult {
+        if [.command, .diff, .toolCall, .toolResult, .fileChange].contains(kind) {
             ScrollView(.horizontal) {
                 Text(text)
-                    .font(.system(.callout, design: .monospaced))
+                    .font(.system(size: 12, design: .monospaced))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12)
@@ -313,15 +357,15 @@ private struct EventBody: View {
 }
 
 private struct MetadataGrid: View {
-    let metadata: [String: String]
+    let entries: [(key: String, value: String)]
 
     var body: some View {
         Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 5) {
-            ForEach(metadata.keys.sorted(), id: \.self) { key in
+            ForEach(entries, id: \.key) { entry in
                 GridRow {
-                    Text(key.replacingOccurrences(of: "_", with: " ").capitalized)
+                    Text(entry.key.replacingOccurrences(of: "_", with: " ").capitalized)
                         .foregroundStyle(.secondary)
-                    Text(metadata[key, default: ""])
+                    Text(entry.value)
                         .textSelection(.enabled)
                 }
                 .font(.caption)
@@ -352,7 +396,45 @@ private struct RichText: View {
     let text: String
 
     var body: some View {
-        Text(MarkdownRenderCache.attributedText(for: text))
+        let segments = MarkdownRenderCache.segments(for: text)
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(segments.indices, id: \.self) { index in
+                switch segments[index] {
+                case .prose(let prose):
+                    Text(prose)
+                case .code(let code):
+                    CodeBlock(text: code)
+                }
+            }
+        }
+    }
+}
+
+private struct CodeBlock: View {
+    let text: String
+    @State private var isHovering = false
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            Text(text)
+                .font(.system(size: 12, design: .monospaced))
+                .lineSpacing(3)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(12)
+        }
+        .scrollIndicators(.automatic)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(alignment: .topTrailing) {
+            CopyButton(text: text)
+                .labelStyle(.iconOnly)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .padding(8)
+                .opacity(isHovering ? 1 : 0)
+        }
+        .onHover { isHovering = $0 }
     }
 }
 
@@ -362,8 +444,13 @@ private struct RichText: View {
 /// entry count and source length, so old transcripts do not accumulate.
 @MainActor
 private enum MarkdownRenderCache {
+    enum Segment {
+        case prose(AttributedString)
+        case code(String)
+    }
+
     private struct Entry {
-        let attributedText: AttributedString
+        let segments: [Segment]
         let characterCount: Int
         var lastAccess: UInt64
     }
@@ -374,21 +461,27 @@ private enum MarkdownRenderCache {
     private static var totalCharacterCount = 0
     private static var accessCounter: UInt64 = 0
 
-    static func attributedText(for text: String) -> AttributedString {
+    static func segments(for text: String) -> [Segment] {
         accessCounter &+= 1
         if var entry = entries[text] {
             entry.lastAccess = accessCounter
             entries[text] = entry
-            return entry.attributedText
+            return entry.segments
         }
 
-        let rendered = (try? AttributedString(
-            markdown: text,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        )) ?? AttributedString(text)
+        let rendered: [Segment] = RichSegment.segments(for: text).map { segment in
+            switch segment {
+            case .code(let code): .code(code)
+            case .prose(let prose):
+                .prose((try? AttributedString(
+                    markdown: prose,
+                    options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+                )) ?? AttributedString(prose))
+            }
+        }
         let characterCount = text.count
         entries[text] = Entry(
-            attributedText: rendered,
+            segments: rendered,
             characterCount: characterCount,
             lastAccess: accessCounter
         )

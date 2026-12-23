@@ -60,6 +60,11 @@ let package = Package(
             dependencies: ["ThreadlineRuntime", "ProviderKit", "ConversationCore"],
             path: "Tests/ThreadlineRuntimeTests"
         ),
+        .testTarget(
+            name: "ThreadlineTests",
+            dependencies: ["Threadline", "ThreadlineRuntime", "ConversationCore"],
+            path: "Tests/ThreadlineTests"
+        ),
     ],
     swiftLanguageModes: [.v6]
 )

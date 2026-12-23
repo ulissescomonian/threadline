@@ -143,6 +143,10 @@ invariants:
 - triggers received during a run coalesce into at most one follow-up run;
 - manual Refresh or Sync never competes with an automatic run;
 - automatic import precedes automatic sync;
+- automatic sync defers conversations that are still active, while manual sync
+  publishes all pending work;
+- storage maintenance runs only after a successful automatic sync and only with
+  the user's consent;
 - automatic work does not set the manual import/sync presentation flags;
 - automatic publication updates library, selection, and detail without an
   intermediate empty UI state;

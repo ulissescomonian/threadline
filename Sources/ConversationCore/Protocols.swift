@@ -147,6 +147,7 @@ public protocol ConversationStore: Sendable {
     func saveSyncCursor(_ cursor: SyncCursor, transportIdentifier: String) async throws
     func upsert(_ conversation: ProviderConversation) async throws
     func listConversations(query: String?, provider: ProviderKind?, favoritesOnly: Bool) async throws -> [ConversationSummary]
+    func listConversations(query: String?, provider: ProviderKind?, favoritesOnly: Bool, limit: Int?) async throws -> [ConversationSummary]
     func conversation(id: String) async throws -> ConversationDetail?
     func setFavorite(_ favorite: Bool, conversationID: String) async throws
     func setNotes(_ notes: String, conversationID: String) async throws
@@ -181,6 +182,16 @@ public extension ConversationStore {
         let result = RemoteApplyResult(processedEnvelopeCount: envelopes.count)
         await onProgress(result)
         return result
+    }
+
+    func listConversations(
+        query: String?,
+        provider: ProviderKind?,
+        favoritesOnly: Bool,
+        limit: Int?
+    ) async throws -> [ConversationSummary] {
+        let all = try await listConversations(query: query, provider: provider, favoritesOnly: favoritesOnly)
+        return limit.map { Array(all.prefix(max(0, $0))) } ?? all
     }
 
     func loadProviderIngestCursor(provider: ProviderKind) async throws -> Date? { nil }

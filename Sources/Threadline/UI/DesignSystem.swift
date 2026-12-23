@@ -122,6 +122,14 @@ extension SyncAvailability {
         }
     }
 
+    /// Healthy states are the norm and would repeat on every row.
+    var needsMention: Bool {
+        switch self {
+        case .blocked, .divergent: true
+        case .localOnly, .queued, .uploaded, .availableOffline, .acknowledged: false
+        }
+    }
+
     var explanation: String {
         switch self {
         case .localOnly: "This conversation is stored only on this Mac."
@@ -344,22 +352,8 @@ struct StatusPill: View {
     }
 }
 
-struct KeyValuePill: View {
-    let icon: String
-    let value: String
-
-    var body: some View {
-        Label(value, systemImage: icon)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(.quaternary.opacity(0.45), in: Capsule())
-    }
-}
-
 extension Date {
     var threadlineRelative: String {
-        formatted(.relative(presentation: .named, unitsStyle: .wide))
+        threadlineRelative(to: Date())
     }
 }
