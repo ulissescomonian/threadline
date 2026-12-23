@@ -80,6 +80,9 @@ Release assets. Do not describe an ad-hoc or locally signed app as notarized.
 The main app owns automatic reconciliation while it remains running, including
 menu-bar-only operation:
 
+- Start reconciliation from the app itself, never from a window. A login launch
+  opens no window and must not become a regular app, even briefly, because the
+  Dock would keep its icon among recent applications.
 - Run `ingestAll` followed by `syncNow` on startup and macOS wake.
 - Monitor only Codex `sessions`, Codex `archived_sessions`, and Claude Code
   `projects`; do not create missing provider directories.

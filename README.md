@@ -111,7 +111,7 @@ stable while the background run is reading and synchronizing data.
 
 Keep Threadline running in the menu bar for this behavior. Quitting the app
 stops automatic reconciliation. **Start Threadline at login** opens the main app
-in menu-bar mode after sign-in; the embedded `ThreadlineAgent` remains a
+in menu-bar mode after sign-in, without a window or a Dock icon; the embedded `ThreadlineAgent` remains a
 prototype and is not the coordinator for the current automatic loop.
 
 ## Status and diagnostics

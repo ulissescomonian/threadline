@@ -13,6 +13,12 @@ enum DockPresentationPolicy {
         }
         return .accessory
     }
+
+    /// A login launch stays in the menu bar. Without that item the library
+    /// window is the only way to reach the app, so it still opens.
+    static func startsInMenuBar(isLoginLaunch: Bool, showsMenuBarItem: Bool) -> Bool {
+        isLoginLaunch && showsMenuBarItem
+    }
 }
 
 @MainActor
@@ -31,6 +37,21 @@ final class DockPresentationController {
     private var isPreparingToOpenLibrary = false
     private var openRequestGeneration = 0
     private var showsMenuBarItem: Bool
+    /// Becoming a regular app even briefly leaves an icon in the Dock's recent
+    /// applications, so a login launch must never show the library window.
+    /// SwiftUI creates that window before macOS says how the app was opened;
+    /// until then it is held invisible.
+    private enum LaunchState {
+        case undecided
+        case menuBarOnly
+        case open
+    }
+
+    private var launchState = LaunchState.undecided
+    /// SwiftUI only opens windows through a view's environment, so a mounted
+    /// view provides the action for requests that arrive through AppKit.
+    @ObservationIgnored var presentLibraryWindow: (() -> Void)?
+    private var heldWindow: WeakWindow?
 
     init(defaults: UserDefaults = .standard) {
         if defaults.object(forKey: "showMenuBarItem") == nil {
@@ -40,7 +61,44 @@ final class DockPresentationController {
         }
     }
 
+    /// Called once macOS has delivered the launch event.
+    func finishLaunching(isLoginLaunch: Bool) {
+        guard launchState == .undecided else { return }
+        let window = heldWindow?.value
+        heldWindow = nil
+        if DockPresentationPolicy.startsInMenuBar(
+            isLoginLaunch: isLoginLaunch,
+            showsMenuBarItem: showsMenuBarItem
+        ) {
+            launchState = .menuBarOnly
+            window?.close()
+        } else {
+            launchState = .open
+            if let window { registerLibraryWindow(window) }
+        }
+    }
+
+    /// Called before SwiftUI puts the window on screen.
+    func libraryWindowWillAppear(_ window: NSWindow) {
+        guard launchState != .open else { return }
+        window.alphaValue = 0
+        window.animationBehavior = .none
+    }
+
     func registerLibraryWindow(_ window: NSWindow) {
+        switch launchState {
+        case .undecided:
+            heldWindow = WeakWindow(window)
+            return
+        case .menuBarOnly:
+            window.close()
+            return
+        case .open:
+            if window.alphaValue == 0 {
+                window.alphaValue = 1
+                window.animationBehavior = .default
+            }
+        }
         let identifier = ObjectIdentifier(window)
         let shouldFocusForExplicitOpen = isPreparingToOpenLibrary
         if libraryWindows[identifier]?.value == nil {
@@ -71,7 +129,18 @@ final class DockPresentationController {
         reconcileActivationPolicy()
     }
 
-    func prepareToOpenLibrary() async {
+    /// The single path for every explicit request to see the library: the
+    /// menu bar panel, Finder, Spotlight, and the Dock.
+    func openLibrary() async {
+        launchState = .open
+        if focusLibraryWindowIfAvailable() { return }
+        await prepareToOpenLibrary()
+        presentLibraryWindow?()
+        await Task.yield()
+        focusLibraryWindowIfAvailable()
+    }
+
+    private func prepareToOpenLibrary() async {
         openRequestGeneration += 1
         let generation = openRequestGeneration
         isPreparingToOpenLibrary = true
@@ -153,7 +222,8 @@ struct LibraryWindowRegistrationView: NSViewRepresentable {
     let controller: DockPresentationController
 
     func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
+        let view = WindowObservingView(frame: .zero)
+        view.willEnterWindow = { [weak controller] in controller?.libraryWindowWillAppear($0) }
         registerWindow(of: view)
         return view
     }
@@ -167,6 +237,15 @@ struct LibraryWindowRegistrationView: NSViewRepresentable {
             guard let window = view?.window else { return }
             controller?.registerLibraryWindow(window)
         }
+    }
+}
+
+private final class WindowObservingView: NSView {
+    var willEnterWindow: ((NSWindow) -> Void)?
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if let newWindow { willEnterWindow?(newWindow) }
     }
 }
 

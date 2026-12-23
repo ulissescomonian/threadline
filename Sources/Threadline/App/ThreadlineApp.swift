@@ -3,9 +3,19 @@ import SwiftUI
 
 @main
 struct ThreadlineApp: App {
-    @State private var model = AppModel()
-    @State private var dockPresentation = DockPresentationController()
+    @NSApplicationDelegateAdaptor private var appDelegate: ThreadlineAppDelegate
+    @State private var model: AppModel
     @AppStorage("showMenuBarItem") private var showMenuBarItem = true
+
+    private var dockPresentation: DockPresentationController { appDelegate.dockPresentation }
+
+    init() {
+        let model = AppModel()
+        _model = State(initialValue: model)
+        // Reconciliation belongs to the app, not to a window: a login launch
+        // opens none.
+        Task { await model.start() }
+    }
 
     var body: some Scene {
         WindowGroup("Threadline", id: "library") {
@@ -38,6 +48,7 @@ struct ThreadlineApp: App {
             MenuBarSceneContent(model: model, dockPresentation: dockPresentation)
         } label: {
             ThreadlineMenuBarLabel(model: model)
+                .modifier(LibraryWindowPresenter(controller: dockPresentation))
         }
         .menuBarExtraStyle(.window)
 
@@ -80,6 +91,7 @@ private struct AppContainerView: View {
 
     var body: some View {
         RootView(model: model)
+            .modifier(LibraryWindowPresenter(controller: dockPresentation))
             .background {
                 LibraryWindowRegistrationView(controller: dockPresentation)
                     .frame(width: 0, height: 0)
@@ -88,25 +100,27 @@ private struct AppContainerView: View {
     }
 }
 
+private struct LibraryWindowPresenter: ViewModifier {
+    let controller: DockPresentationController
+    @Environment(\.openWindow) private var openWindow
+
+    func body(content: Content) -> some View {
+        content.onAppear {
+            controller.presentLibraryWindow = { openWindow(id: "library") }
+        }
+    }
+}
+
 private struct MenuBarSceneContent: View {
     @Bindable var model: AppModel
     let dockPresentation: DockPresentationController
-    @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         MenuBarContent(
             model: model,
             openMainWindow: {
-                Task { @MainActor in
-                    if dockPresentation.focusLibraryWindowIfAvailable() {
-                        return
-                    }
-                    await dockPresentation.prepareToOpenLibrary()
-                    openWindow(id: "library")
-                    await Task.yield()
-                    dockPresentation.focusLibraryWindowIfAvailable()
-                }
+                Task { await dockPresentation.openLibrary() }
             },
             openSettings: {
                 openSettings()
