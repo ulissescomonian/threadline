@@ -6,14 +6,13 @@ are welcome and should be handled carefully.
 
 ## Supported versions
 
-Threadline is currently an engineering preview. Security fixes are made on the
-latest revision of the `main` branch; there is not yet a supported stable
-release series.
+Security fixes are made on the `main` branch and included in the next release.
+Older releases do not receive separate fixes.
 
 | Version | Security support |
 | --- | --- |
-| Latest `main` | Best effort |
-| Older revisions and local builds | Not supported |
+| Latest release and `main` | Best effort |
+| Older releases and local builds | Not supported |
 
 ## Reporting a vulnerability
 
@@ -38,8 +37,14 @@ A useful private report includes:
 
 ## Current security boundaries
 
-- Provider histories are read-only inputs. Threadline is not intended to modify
-  the original Codex or Claude Code history files.
+- Threadline imports provider histories without changing them. The optional
+  **Continue on Another Mac** may create a session file, or append missing lines
+  to a quiet one. It never rewrites, moves, or deletes existing content, accepts
+  only validated locations, and does not follow links.
+- With that option on, encrypted copies of complete session files from the last
+  30 days are placed in the sync folder. They include everything the provider
+  recorded, such as command output and reasoning data. A session received from
+  another Mac is as trusted as that Mac.
 - The local SQLite library contains readable conversation content. Its local
   confidentiality depends on the macOS user account and storage protections
   such as FileVault.
@@ -53,6 +58,6 @@ A useful private report includes:
   timing, and activity even though conversation payloads and device profiles
   are encrypted.
 - Threadline is an index and synchronization client, not a backup authority.
-  Keep the original provider histories while the project remains a preview.
+  Keep the original provider histories.
 
 These boundaries are not a substitute for reporting a suspected vulnerability.

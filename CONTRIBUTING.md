@@ -1,8 +1,10 @@
 # Contributing to Threadline
 
 Threadline values native macOS behavior, deterministic data handling, privacy,
-and explicit failure states. Changes must preserve provider histories as
-read-only inputs and keep automatic reconciliation safe, quiet, and observable.
+and explicit failure states. Changes must never rewrite, move, or delete content
+in a provider history, and must keep automatic reconciliation safe, quiet, and
+observable. **Continue on Another Mac** is the only feature that may add to those
+histories.
 
 ## Development requirements
 
@@ -57,18 +59,17 @@ after replacing a build.
 
 ## Release DMG packaging
 
-The distributed release is an unsigned Apple Silicon DMG containing Threadline
-1.0.1 (build 15). The app has a local code signature rather than an Apple
-Developer ID signature. Neither app nor DMG is notarized. Installation
-documentation must direct users to Finder's **Open** or **System Settings →
-Privacy & Security → Open Anyway**. Never recommend disabling Gatekeeper,
+The distributed release is an unsigned Apple silicon DMG. Its app has a local,
+ad-hoc code signature rather than an Apple Developer ID signature. Neither app
+nor DMG is notarized. Installation documentation must direct users to **System
+Settings → Privacy & Security → Open Anyway**, or to Finder's **Open** on macOS 14. Never recommend disabling Gatekeeper,
 running `spctl --master-disable`, or stripping quarantine metadata.
 
 After `make app`, create the release artifacts with:
 
 ```bash
 Scripts/package_dmg.sh
-(cd dist && shasum -a 256 -c Threadline-1.0.1-arm64.dmg.sha256)
+(cd dist && shasum -a 256 -c Threadline-1.1.0-arm64.dmg.sha256)
 ```
 
 The script:
@@ -82,10 +83,10 @@ The script:
 7. stages output temporarily and moves each finished file into place only after
    verification.
 
-For the 1.0.1 Apple Silicon bundle the outputs are:
+The version comes from the app's Info plist. For version 1.1.0 the outputs are:
 
-- `dist/Threadline-1.0.1-arm64.dmg`
-- `dist/Threadline-1.0.1-arm64.dmg.sha256`
+- `dist/Threadline-1.1.0-arm64.dmg`
+- `dist/Threadline-1.1.0-arm64.dmg.sha256`
 
 `dist/` is ignored by Git. Attach both files to the same GitHub Release so users
 can verify the DMG before opening it. `APP_PATH` and `OUTPUT_DIR` may select a
@@ -118,7 +119,7 @@ fully applied; interrupted pages are safe to replay.
 
 | Path | Responsibility |
 | --- | --- |
-| `Sources/ProviderKit` | Read-only Codex and Claude Code discovery and parsing |
+| `Sources/ProviderKit` | Codex and Claude Code discovery and parsing, and received sessions |
 | `Sources/ConversationCore` | Models, SQLite/FTS5, encryption, transport, devices |
 | `Sources/ThreadlineRuntime` | Composition, ingestion, scheduler, sync, and health |
 | `Sources/Threadline` | SwiftUI/AppKit app, menu bar, settings, and login control |
@@ -142,12 +143,14 @@ invariants:
 - the scheduler is single-flight;
 - triggers received during a run coalesce into at most one follow-up run;
 - manual Refresh or Sync never competes with an automatic run;
-- automatic import precedes automatic sync;
+- automatic import precedes the exchange of sessions, which precedes library sync
+  and does not depend on its result;
 - automatic sync defers conversations that are still active, while manual sync
   publishes all pending work;
 - storage maintenance runs only after a successful automatic sync and only with
   the user's consent;
-- automatic work does not set the manual import/sync presentation flags;
+- automatic work does not set the manual import/sync presentation flags; only a
+  long exchange of sessions updates its counters, at most once a second;
 - automatic publication updates library, selection, and detail without an
   intermediate empty UI state;
 - failures keep the durable queue, appear as Needs Attention, and retry later.
@@ -165,7 +168,7 @@ the affected ingestion, synchronization, or application-services suite.
 Connection state and queue state are independent:
 
 - never show **Up to date** when pending objects exist;
-- pending data is **Waiting to sync**, not a diagnostic failure;
+- pending data is **Saved on this Mac**, not a diagnostic failure;
 - a healthy sync-folder connection does not mean the queue is empty;
 - automatic failures are visible without a modal in the sidebar, menu bar,
   Health Center, and Needs Attention view;
@@ -222,7 +225,8 @@ Only synthetic, reviewable fixtures may be committed. Never commit:
 - usernames, hostnames, device identifiers, serial numbers, or private paths;
 - recovery keys, Keychain exports, tokens, credentials, signing assets,
   provisioning profiles, or certificates;
-- screenshots containing conversations or identifying metadata;
+- screenshots with real conversations or identifying metadata; images in
+  `Docs/images` show invented conversations from an isolated copy of the app;
 - generated `.build` products, DMGs, or IDE user state.
 
 Provider and sync inputs are untrusted. Prefer bounded streaming reads, avoid
@@ -237,7 +241,7 @@ of automated tests.
 
 - [ ] Scope and user-visible behavior are explained.
 - [ ] Persisted and synchronized compatibility was evaluated.
-- [ ] Provider inputs remain read-only.
+- [ ] Provider histories are never rewritten, moved, or deleted.
 - [ ] Automatic reconciliation remains single-flight and visually quiet.
 - [ ] Queue and connection status remain semantically distinct.
 - [ ] Tests cover the regression or contract change.
