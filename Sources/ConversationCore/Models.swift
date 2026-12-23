@@ -247,12 +247,13 @@ public enum SyncEnvelopeLimits {
     public static let maximumCursorBytes = 1 * 1_024 * 1_024
     public static let maximumIdentifierBytes = 8 * 1_024
     public static let maximumMetadataStringBytes = 16 * 1_024
+    /// Authenticated envelope whose cleartext is compressed before encryption.
+    public static let compressedFormatVersion = 3
     public static let authenticatedFormatVersion = 2
     public static let legacyFormatVersion = 1
 
     public static func validate(_ envelope: SyncEnvelope) throws {
-        guard envelope.logicalVersion == legacyFormatVersion
-                || envelope.logicalVersion == authenticatedFormatVersion else {
+        guard (legacyFormatVersion...compressedFormatVersion).contains(envelope.logicalVersion) else {
             throw ThreadlineError.invalidPayload(
                 "Unsupported sync envelope version: \(envelope.logicalVersion)"
             )

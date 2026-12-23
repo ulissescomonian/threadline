@@ -201,6 +201,13 @@ public actor SQLiteConversationStore: ConversationStore {
                 WHERE acknowledged_at IS NULL
                 """
             )
+            try database.execute(
+                """
+                CREATE INDEX IF NOT EXISTS sync_outbox_object_acknowledged
+                ON sync_outbox(object_type, object_id, acknowledged_at)
+                WHERE acknowledged_at IS NOT NULL
+                """
+            )
             let hasRawPayloadMinimizationMigration = try database.scalarInt(
                 "SELECT COUNT(*) FROM schema_migrations WHERE version = 4"
             ) > 0
@@ -557,6 +564,15 @@ public actor SQLiteConversationStore: ConversationStore {
         limit: Int,
         maximumBytes: Int
     ) async throws -> [SyncEnvelope] {
+        try await pendingEnvelopes(limit: limit, maximumBytes: maximumBytes, policy: .immediate, now: Date())
+    }
+
+    public func pendingEnvelopes(
+        limit: Int,
+        maximumBytes: Int,
+        policy: SyncPublicationPolicy,
+        now: Date
+    ) async throws -> [SyncEnvelope] {
         guard queuesForSync, limit > 0 else { return [] }
         guard maximumBytes > 0 else {
             throw ThreadlineError.invalidPayload(
@@ -575,6 +591,7 @@ public actor SQLiteConversationStore: ConversationStore {
                      encrypted_payload, payload_hash
               FROM sync_outbox
               WHERE acknowledged_at IS NULL
+                AND (? = 0 OR \(Self.settledPendingPredicate))
               ORDER BY created_at ASC, id ASC
               LIMIT ?
             ), ordered_pending AS (
@@ -593,7 +610,12 @@ public actor SQLiteConversationStore: ConversationStore {
             WHERE running_bytes <= ? OR row_position = 1
             ORDER BY created_at ASC, id ASC
             """,
-            bindings: [.integer(Int64(limit)), .integer(Int64(maximumBytes))]
+            bindings: [
+                .integer(policy.defersActiveConversations ? 1 : 0),
+                .real(now.timeIntervalSince1970 - policy.quietInterval),
+                .real(now.timeIntervalSince1970 - policy.maximumDelay),
+                .integer(Int64(limit)), .integer(Int64(maximumBytes)),
+            ]
         )
         let candidates = try rows.map(Self.decodeEnvelope)
         return try SyncEnvelopeBatcher.prefix(
@@ -601,6 +623,66 @@ public actor SQLiteConversationStore: ConversationStore {
             maximumCount: limit,
             maximumBytes: maximumBytes
         )
+    }
+
+    /// A pending snapshot is worth publishing when its conversation went quiet,
+    /// or when the version other Macs have is older than the maximum delay. A
+    /// conversation that was never published qualifies immediately.
+    private static let settledPendingPredicate = """
+        (
+          NOT EXISTS (
+            SELECT 1 FROM conversations c
+            WHERE c.id = sync_outbox.object_id AND c.updated_at > ?
+          )
+          OR COALESCE((
+            SELECT MAX(sent.acknowledged_at) FROM sync_outbox sent
+            WHERE sent.object_type = sync_outbox.object_type
+              AND sent.object_id = sync_outbox.object_id
+              AND sent.acknowledged_at IS NOT NULL
+          ), 0) <= ?
+        )
+        """
+
+    public func publishedConversationIDsByEnvelope() async throws -> [String: String] {
+        let rows = try database.rows(
+            """
+            SELECT id, object_id FROM sync_outbox
+            WHERE object_type = 'conversation' AND acknowledged_at IS NOT NULL AND origin_device_id = ?
+            """,
+            bindings: [.text(deviceID)]
+        )
+        return Dictionary(rows.compactMap { row in
+            guard let envelopeID = row[safe: 0]?.string, let conversationID = row[safe: 1]?.string else { return nil }
+            return (envelopeID, conversationID)
+        }, uniquingKeysWith: { first, _ in first })
+    }
+
+    public func requeueForRepublication(conversationIDs: [String], limit: Int) async throws -> Int {
+        guard queuesForSync else { return 0 }
+        var requeued = 0
+        // Conversations missing from this library are skipped, not counted, so
+        // they can never starve the ones behind them.
+        for id in conversationIDs where requeued < limit {
+            try Task.checkCancellation()
+            // A newer local snapshot that is already queued will replace the
+            // published version by itself.
+            guard try database.scalarInt(
+                "SELECT COUNT(*) FROM sync_outbox WHERE object_type = 'conversation' AND object_id = ? AND acknowledged_at IS NULL",
+                bindings: [.text(id)]
+            ) == 0,
+                let conversation = try storedProviderConversation(id: id),
+                conversation.summary.originDeviceID == deviceID else { continue }
+            let envelope = try envelopeCodec.seal(conversation, originDeviceID: deviceID, createdAt: Date())
+            try database.transaction {
+                try insertOutbox(envelope, objectID: id)
+                try database.execute(
+                    "UPDATE conversations SET sync_availability = ? WHERE id = ?",
+                    bindings: [.text(SyncAvailability.queued.rawValue), .text(id)]
+                )
+            }
+            requeued += 1
+        }
+        return requeued
     }
 
     public func markEnvelopesAcknowledged(ids: [String]) async throws {
@@ -699,10 +781,15 @@ public actor SQLiteConversationStore: ConversationStore {
                     let record = decoded[index]
                     if supersededIndices.contains(index) {
                         committedSuperseded += 1
-                    } else if record.envelope.originDeviceID != deviceID,
-                              let resolved = try resolveRemoteConflict(
-                                record.conversation, envelope: record.envelope
-                              ) {
+                    } else if record.envelope.originDeviceID == deviceID {
+                        if try shouldRestoreOwnConversation(record.conversation) {
+                            try write(record.conversation, syncAvailability: .acknowledged)
+                            committedIDs.insert(record.conversation.summary.id)
+                            committedWrites += 1
+                        }
+                    } else if let resolved = try resolveRemoteConflict(
+                        record.conversation, envelope: record.envelope
+                    ) {
                         try write(resolved, syncAvailability: .availableOffline)
                         committedIDs.insert(resolved.summary.id)
                         committedWrites += 1
@@ -734,6 +821,24 @@ public actor SQLiteConversationStore: ConversationStore {
             supersededVersionCount: superseded,
             quarantinedEnvelopeCount: quarantined
         )
+    }
+
+    /// This Mac normally holds everything it published. After its local index
+    /// is lost, the sync space may be the only remaining copy of conversations
+    /// whose provider files are gone, so a missing or older one is restored.
+    private func shouldRestoreOwnConversation(_ incoming: ProviderConversation) throws -> Bool {
+        let existing = try database.rows(
+            "SELECT updated_at, origin_device_id FROM conversations WHERE id = ?",
+            bindings: [.text(incoming.summary.id)]
+        ).first
+        guard let existing else { return true }
+        guard existing[safe: 1]?.string == deviceID,
+              let localUpdated = existing[safe: 0]?.double,
+              incoming.summary.updatedAt.timeIntervalSince1970 > localUpdated else { return false }
+        return try database.scalarInt(
+            "SELECT COUNT(*) FROM sync_outbox WHERE object_type = 'conversation' AND object_id = ? AND acknowledged_at IS NULL",
+            bindings: [.text(incoming.summary.id)]
+        ) == 0
     }
 
     private struct DecodedRemoteConversation {

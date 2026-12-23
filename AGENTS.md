@@ -89,6 +89,12 @@ menu-bar-only operation:
   coalesced into at most one follow-up run.
 - A manual refresh/sync request during an automatic run schedules that
   follow-up instead of overlapping or being discarded.
+- Automatic runs publish a changed conversation once it has been quiet for 10
+  minutes, or at most hourly while it stays active. A conversation that was
+  never published goes out immediately. Every manual request publishes all
+  pending work, including the follow-up scheduled during an automatic run.
+- Storage maintenance runs inside the automatic run after a successful sync, so
+  it never overlaps imports or syncs. It requires explicit user consent.
 - Automatic runs are visually silent: no import banner, sync spinner, progress
   stream, modal, or button dim/undim cycle. Publish one consolidated library
   update after ingestion and sync, while preserving the current selection.
@@ -120,6 +126,13 @@ validation for both unchanged libraries and a changing selected conversation.
   emptiness before mutation.
 - Sync publication must remain encrypted, bounded, atomic, idempotent, and safe
   for retry, partial downloads, delayed/out-of-order files, and conflicts.
+- Compress before encrypting, bound the expanded size, and keep the envelope
+  identity independent of its format. Publish the compact format only when every
+  active device in the registry can read it.
+- Retire a published segment only when a newer segment for the same conversation
+  is present. Write the authenticated compaction index before deleting files,
+  touch only this device's namespace, and never remove a publication whose
+  conversation is unknown. Readers must stop at an unexplained gap.
 - Device removal is cooperative, not cryptographic erasure. Do not imply strong
   revocation without key rotation.
 - Use isolated temporary directories and `THREADLINE_APP_SUPPORT` for tests.

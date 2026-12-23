@@ -15,6 +15,12 @@ public actor FolderSyncTransport: SyncTransport {
     private let readParallelism: @Sendable () -> Int
     private var segmentInventories: [String: FolderSegmentInventory] = [:]
     private var cachedSegmentFileCount = 0
+    /// Conversation identifiers already read from this Mac's own publication
+    /// markers, keyed by marker file name. Markers are immutable.
+    private var resolvedPublications: [String: String] = [:]
+    /// Until every active Mac is known to read compact segments, publish the
+    /// format that all releases understand.
+    private var peers = SyncPeerCapabilities(outdatedDeviceNames: [""])
     internal private(set) var inventoryEnumerationCount = 0
 
     public init(
@@ -72,6 +78,14 @@ public actor FolderSyncTransport: SyncTransport {
             timeout: segmentReadTimeout
         )
         identifier = "folder-v1:\(manifest.syncSpaceID)"
+    }
+
+    public func updatePeerCapabilities(_ capabilities: SyncPeerCapabilities) async {
+        peers = capabilities
+    }
+
+    private var publishesCompactSegments: Bool {
+        peers.supportsCompactStorage && publicationCodec != nil && headAuthenticationKey != nil
     }
 
     public func push(_ envelopes: [SyncEnvelope]) async throws {
@@ -330,10 +344,22 @@ public actor FolderSyncTransport: SyncTransport {
                         "A device folder exceeds the safe publication-count limit."
                     )
                 }
-                let publicationsByEnvelopeHash = Dictionary(grouping: existingPublications) {
+                let retired = try retiredSequences(
+                    at: coordinatedDeviceURL,
+                    deviceHash: currentDeviceDirectoryName
+                )
+                let publicationsByEnvelopeHash = Dictionary(grouping: existingPublications.filter {
+                    // A retired publication no longer proves that its content
+                    // is available, so it must not suppress a new upload.
+                    Self.publicationSequence(from: $0.lastPathComponent).map { !retired.contains($0) } ?? true
+                }) {
                     Self.publicationEnvelopeHash(from: $0.lastPathComponent) ?? ""
                 }
+                let container: FolderSegmentContainer = publishesCompactSegments ? .compact : .json
+                let format: EncryptedEnvelopeCodec.Format = publishesCompactSegments ? .compressed : .uncompressed
+                // Sequences are never reused, including those already removed.
                 var sequence = max(
+                    retired.ranges.last?.upperBound ?? 0,
                     existing.compactMap {
                         Self.sequence(from: $0.lastPathComponent)
                     }.max() ?? 0,
@@ -347,20 +373,25 @@ public actor FolderSyncTransport: SyncTransport {
                     let envelopeHash = FolderSyncFileSystem.sha256(Data(envelope.id.utf8))
                     let existingMarkers = (publicationsByEnvelopeHash[envelopeHash] ?? [])
                         .sorted { $0.lastPathComponent < $1.lastPathComponent }
-                    if existingMarkers.count > 1 {
+                    var publications: [(container: FolderSegmentContainer?, marker: FolderPublicationMarker)] = []
+                    for url in existingMarkers {
+                        let marker = try Self.readPublicationMarker(at: url)
+                        try Self.validate(marker, fileName: url.lastPathComponent, envelope: envelope)
+                        publications.append((.matching(fileName: marker.segmentFileName), marker))
+                    }
+                    // Rewriting an old snapshot in the compact container briefly
+                    // leaves one publication per container. Two in the same
+                    // container still mean competing writers.
+                    if Set(publications.map(\.container)).count != publications.count {
                         throw ThreadlineError.invalidPayload(
                             "A folder sync envelope has competing publication markers."
                         )
                     }
-                    if let existingMarkerURL = existingMarkers.first {
-                        let marker = try Self.readPublicationMarker(at: existingMarkerURL)
-                        try Self.validate(
-                            marker,
-                            fileName: existingMarkerURL.lastPathComponent,
-                            envelope: envelope
-                        )
+                    let published = publications.first { $0.container == .compact }
+                        ?? (container == .compact ? nil : publications.first)
+                    if let published {
                         try verifyExistingPublication(
-                            marker,
+                            published.marker,
                             envelope: envelope,
                             segmentsURL: coordinatedURL
                         )
@@ -374,13 +405,11 @@ public actor FolderSyncTransport: SyncTransport {
                         )
                     }
                     sequence = next
-                    let segment = FolderEnvelopeSegment(
-                        version: 1,
+                    let segmentData = try container.encode(
                         sequence: sequence,
                         writerDeviceHash: currentDeviceDirectoryName,
-                        envelope: envelope
+                        envelope: try publicationCodec?.transcode(envelope, to: format) ?? envelope
                     )
-                    let segmentData = try FolderSyncFileSystem.encoder.encode(segment)
                     guard segmentData.count <= FolderSyncLimits.maximumSegmentBytes else {
                         throw ThreadlineError.invalidPayload(
                             "A folder sync segment exceeds its safe encoded size limit."
@@ -389,7 +418,8 @@ public actor FolderSyncTransport: SyncTransport {
                     let segmentHash = FolderSyncFileSystem.sha256(segmentData)
                     let segmentName = Self.segmentFileName(
                         sequence: sequence,
-                        contentHash: segmentHash
+                        contentHash: segmentHash,
+                        container: container
                     )
                     let marker = FolderPublicationMarker(
                         version: 1,
@@ -487,12 +517,11 @@ public actor FolderSyncTransport: SyncTransport {
 
         let publishedSegment: FolderEnvelopeSegment
         do {
-            publishedSegment = try FolderSyncFileSystem.decoder.decode(
-                FolderEnvelopeSegment.self,
-                from: existingData
-            )
-            guard publishedSegment.version == 1,
-                  publishedSegment.sequence == marker.sequence,
+            guard let container = FolderSegmentContainer.matching(fileName: marker.segmentFileName) else {
+                throw ThreadlineError.invalidPayload("Invalid published segment")
+            }
+            publishedSegment = try container.decode(existingData)
+            guard publishedSegment.sequence == marker.sequence,
                   publishedSegment.writerDeviceHash == currentDeviceDirectoryName,
                   publishedSegment.envelope.id == marker.envelopeID else {
                 throw ThreadlineError.invalidPayload("Invalid published segment")
@@ -609,9 +638,20 @@ public actor FolderSyncTransport: SyncTransport {
                     cachedSegmentFileCount += fileCount
                 }
             }
+            // A damaged or not yet authenticated index is treated as absent.
+            // The reader then waits at the gap instead of skipping content.
+            let retired = (try? retiredSequences(at: deviceURL, deviceHash: deviceHash)) ?? FolderSequenceRanges()
             var sequence = (watermarks[deviceHash] ?? 0) + 1
             var pendingSequences: [FolderPendingSequence] = []
-            while let candidates = grouped[sequence] {
+            while true {
+                // The newest version of a conversation is never retired, so a
+                // retired range is always followed by the live segment that
+                // supersedes it and carries the watermark forward.
+                if let range = retired.range(containing: sequence) {
+                    sequence = range.upperBound + 1
+                    continue
+                }
+                guard let candidates = grouped[sequence] else { break }
                 let sorted = candidates.sorted { $0.url.lastPathComponent < $1.url.lastPathComponent }
                 let sequenceByteCount = try sorted.reduce(Int64(0)) { partial, candidate in
                     try Self.addingExact(
@@ -654,6 +694,235 @@ public actor FolderSyncTransport: SyncTransport {
             performedFullScan: performedFullScan,
             segmentModificationDates: segmentModificationDates
         )
+    }
+
+    private func retiredSequences(at deviceURL: URL, deviceHash: String) throws -> FolderSequenceRanges {
+        guard let headAuthenticationKey else { return FolderSequenceRanges() }
+        return try FolderCompactionIndex.load(
+            from: deviceURL,
+            deviceHash: deviceHash,
+            syncSpaceID: manifest.syncSpaceID,
+            key: headAuthenticationKey
+        )
+    }
+
+    // MARK: - Storage maintenance
+
+    public func storageUsage() async throws -> SyncStorageUsage? {
+        try validateConfiguredSpace()
+        var usage = SyncStorageUsage()
+        let devicesURL = rootURL.appendingPathComponent("devices", isDirectory: true)
+        guard FileManager.default.fileExists(atPath: devicesURL.path) else { return usage }
+        for deviceURL in try validatedDeviceDirectories(at: devicesURL) {
+            for folder in ["segments", "published"] {
+                try Task.checkCancellation()
+                let url = deviceURL.appendingPathComponent(folder, isDirectory: true)
+                guard FileManager.default.fileExists(atPath: url.path) else { continue }
+                for entry in try FolderSyncFileSystem.directoryContents(at: url) {
+                    let size = Int64(try entry.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+                    usage.totalByteCount += size
+                    usage.fileCount += 1
+                    if FolderSegmentContainer.matching(fileName: entry.lastPathComponent) == .json {
+                        usage.uncompressedByteCount += size
+                    }
+                }
+            }
+        }
+        return usage
+    }
+
+    /// Removes versions of this Mac's conversations that a newer published
+    /// version already replaces. Work is bounded, resumable, and limited to the
+    /// namespace this device owns.
+    ///
+    /// - Parameter knownPublications: conversation identifiers by envelope
+    ///   identifier, taken from local delivery receipts. Anything missing is
+    ///   read from the published markers, up to `maximumMarkerReads`.
+    public func compactOwnHistory(
+        knownPublications: [String: String],
+        maximumMarkerReads: Int,
+        maximumRemovals: Int
+    ) async throws -> SyncStorageCompaction? {
+        try validateConfiguredSpace()
+        var result = SyncStorageCompaction()
+        guard publishesCompactSegments, let key = headAuthenticationKey else {
+            result.outdatedDeviceNames = peers.outdatedDeviceNames
+            return result
+        }
+        let segmentsURL = try currentSegmentsURL()
+        let deviceURL = segmentsURL.deletingLastPathComponent()
+        let publicationsURL = deviceURL.appendingPathComponent("published", isDirectory: true)
+        guard FileManager.default.fileExists(atPath: publicationsURL.path) else { return result }
+
+        var retired = try retiredSequences(at: deviceURL, deviceHash: currentDeviceDirectoryName)
+        var segments: [Int64: URL] = [:]
+        var ambiguousSequences = Set<Int64>()
+        for url in try FolderSyncFileSystem.directoryContents(at: segmentsURL) {
+            guard let sequence = Self.sequence(from: url.lastPathComponent), !retired.contains(sequence) else { continue }
+            if segments.updateValue(url, forKey: sequence) != nil { ambiguousSequences.insert(sequence) }
+        }
+
+        // Newest first: a conversation's latest version is identified before
+        // any of the older versions it makes redundant.
+        let conversationsByEnvelopeHash = Dictionary(knownPublications.map {
+            (FolderSyncFileSystem.sha256(Data($0.key.utf8)), $0.value)
+        }, uniquingKeysWith: { first, _ in first })
+        let markers = try FolderSyncFileSystem.directoryContents(at: publicationsURL)
+            .compactMap { url in Self.publicationSequence(from: url.lastPathComponent).map { ($0, url) } }
+            .filter { !retired.contains($0.0) }
+            .sorted { $0.0 > $1.0 }
+        var unresolved: [URL] = []
+        for (_, url) in markers where resolvedPublications[url.lastPathComponent] == nil {
+            if let hash = Self.publicationEnvelopeHash(from: url.lastPathComponent),
+               let conversationID = conversationsByEnvelopeHash[hash] {
+                resolvedPublications[url.lastPathComponent] = conversationID
+            } else {
+                unresolved.append(url)
+            }
+        }
+        for (name, conversationID) in try await readPublishedConversationIDs(
+            Array(unresolved.prefix(max(0, maximumMarkerReads)))
+        ) {
+            resolvedPublications[name] = conversationID
+        }
+
+        var newest: [String: Int64] = [:]
+        var superseded: [Int64] = []
+        for (sequence, url) in markers {
+            guard let conversationID = resolvedPublications[url.lastPathComponent] else {
+                result.unresolvedPublicationCount += 1
+                continue
+            }
+            if newest[conversationID] != nil {
+                superseded.append(sequence)
+                continue
+            }
+            // Only a version whose file is really present may replace others.
+            guard !ambiguousSequences.contains(sequence),
+                  let segment = segments[sequence],
+                  let size = try segment.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  size > 0 else { continue }
+            newest[conversationID] = sequence
+            if FolderSegmentContainer.matching(fileName: segment.lastPathComponent) == .json {
+                result.uncompressedConversationIDs.append(conversationID)
+            }
+        }
+
+        try Task.checkCancellation()
+        if !superseded.isEmpty {
+            retired.insert(superseded)
+            try FolderCompactionIndex.write(
+                retired,
+                to: deviceURL,
+                deviceHash: currentDeviceDirectoryName,
+                syncSpaceID: manifest.syncSpaceID,
+                key: key
+            )
+        }
+        if !retired.isEmpty {
+            try removeRetiredFiles(retired, from: deviceURL, maximumCount: maximumRemovals, result: &result)
+        }
+        return result
+    }
+
+    /// Deletes files the published index already declares retired. The index is
+    /// re-read by callers on the next pass, so an interruption at any point only
+    /// leaves files that a later pass removes.
+    private func removeRetiredFiles(
+        _ retired: FolderSequenceRanges,
+        from deviceURL: URL,
+        maximumCount: Int,
+        result: inout SyncStorageCompaction
+    ) throws {
+        var files: [(url: URL, isSegment: Bool, byteCount: Int64)] = []
+        // Markers go first: a marker without its segment would make a retry of
+        // that exact version fail verification.
+        for (folder, isSegment) in [("published", false), ("segments", true)] {
+            for url in try FolderSyncFileSystem.directoryContents(
+                at: deviceURL.appendingPathComponent(folder, isDirectory: true)
+            ) {
+                let name = url.lastPathComponent
+                guard let sequence = isSegment ? Self.sequence(from: name) : Self.publicationSequence(from: name),
+                      retired.contains(sequence) else { continue }
+                let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+                guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+                files.append((url, isSegment, Int64(values.fileSize ?? 0)))
+            }
+        }
+        let selected = files.prefix(max(0, maximumCount))
+        result.pendingRemovalCount = files.count - selected.count
+        for start in stride(from: 0, to: selected.count, by: FolderSyncLimits.maximumRemovalsPerCoordination) {
+            try Task.checkCancellation()
+            let batch = selected[start..<min(start + FolderSyncLimits.maximumRemovalsPerCoordination, selected.count)]
+            var operationError: Error?
+            var coordinationError: NSError?
+            NSFileCoordinator(filePresenter: nil).coordinate(
+                writingItemAt: deviceURL, options: [.forMerging], error: &coordinationError
+            ) { _ in
+                do {
+                    for file in batch {
+                        do {
+                            try FileManager.default.removeItem(at: file.url)
+                        } catch CocoaError.fileNoSuchFile {
+                            continue
+                        }
+                        resolvedPublications.removeValue(forKey: file.url.lastPathComponent)
+                        result.reclaimedByteCount += file.byteCount
+                        if file.isSegment { result.removedVersionCount += 1 }
+                    }
+                } catch {
+                    operationError = error
+                }
+            }
+            if let coordinationError { throw coordinationError }
+            if let operationError { throw operationError }
+        }
+        segmentInventories.removeAll()
+        cachedSegmentFileCount = 0
+    }
+
+    private func readPublishedConversationIDs(_ urls: [URL]) async throws -> [String: String] {
+        let executor = segmentReadExecutor
+        var output: [String: String] = [:]
+        let width = max(1, min(FolderSyncLimits.maximumConcurrentSegmentReads, readParallelism()))
+        for start in stride(from: 0, to: urls.count, by: width) {
+            try Task.checkCancellation()
+            let batch = urls[start..<min(start + width, urls.count)]
+            await withTaskGroup(of: (String, String?).self) { group in
+                for url in batch {
+                    group.addTask {
+                        let read = await executor.read(
+                            at: url,
+                            maximumByteCount: FolderSyncLimits.maximumPublicationMarkerBytes,
+                            reader: FolderSyncFileSystem.readImmutableData
+                        )
+                        guard case .data(let data) = read,
+                              let marker = try? FolderSyncFileSystem.decoder.decode(
+                                FolderPublicationMarker.self, from: data
+                              ),
+                              marker.sequence == Self.publicationSequence(from: url.lastPathComponent),
+                              marker.envelopeHash == Self.publicationEnvelopeHash(from: url.lastPathComponent),
+                              marker.envelopeHash == FolderSyncFileSystem.sha256(Data(marker.envelopeID.utf8))
+                        else { return (url.lastPathComponent, nil) }
+                        return (url.lastPathComponent, Self.conversationID(fromEnvelopeID: marker.envelopeID))
+                    }
+                }
+                for await (name, conversationID) in group {
+                    if let conversationID { output[name] = conversationID }
+                }
+            }
+        }
+        return output
+    }
+
+    /// Envelope identifiers are `conversation:<conversation id>:<sha256>`, and
+    /// the conversation identifier may itself contain colons.
+    private static func conversationID(fromEnvelopeID id: String) -> String? {
+        let prefix = "conversation:"
+        guard id.hasPrefix(prefix), id.count > prefix.count + 65 else { return nil }
+        let body = id.dropFirst(prefix.count)
+        guard isLowercaseHash(String(body.suffix(64))), body.dropLast(64).last == ":" else { return nil }
+        return String(body.dropLast(65))
     }
 
     private func advisoryHead(at deviceURL: URL, deviceHash: String) throws -> FolderDeviceHead? {
@@ -841,12 +1110,14 @@ public actor FolderSyncTransport: SyncTransport {
         }
         let segment: FolderEnvelopeSegment
         do {
-            segment = try FolderSyncFileSystem.decoder.decode(FolderEnvelopeSegment.self, from: data)
+            guard let container = FolderSegmentContainer.matching(fileName: url.lastPathComponent) else {
+                throw ThreadlineError.invalidPayload("Unknown segment container")
+            }
+            segment = try container.decode(data)
         } catch {
             throw ThreadlineError.invalidPayload("A folder sync segment is malformed.")
         }
-        guard segment.version == 1,
-              segment.sequence == expectedSequence,
+        guard segment.sequence == expectedSequence,
               segment.writerDeviceHash == expectedDeviceHash,
               FolderSyncFileSystem.deviceDirectoryName(segment.envelope.originDeviceID)
                 == expectedDeviceHash else {
@@ -925,8 +1196,8 @@ public actor FolderSyncTransport: SyncTransport {
     }
 
     private static func sequence(from fileName: String) -> Int64? {
-        guard fileName.hasSuffix(".tlenvelope") else { return nil }
-        let stem = String(fileName.dropLast(".tlenvelope".count))
+        guard let container = FolderSegmentContainer.matching(fileName: fileName) else { return nil }
+        let stem = String(fileName.dropLast(container.fileExtension.count))
         guard stem.count == 20 + 1 + 64 else { return nil }
         let separator = stem.index(stem.startIndex, offsetBy: 20)
         guard stem[separator] == "-" else { return nil }
@@ -941,13 +1212,18 @@ public actor FolderSyncTransport: SyncTransport {
     }
 
     private static func fileHash(from fileName: String) -> String? {
-        guard sequence(from: fileName) != nil else { return nil }
-        let stem = String(fileName.dropLast(".tlenvelope".count))
+        guard sequence(from: fileName) != nil,
+              let container = FolderSegmentContainer.matching(fileName: fileName) else { return nil }
+        let stem = String(fileName.dropLast(container.fileExtension.count))
         return String(stem.suffix(64))
     }
 
-    private static func segmentFileName(sequence: Int64, contentHash: String) -> String {
-        String(format: "%020lld-%@.tlenvelope", sequence, contentHash)
+    private static func segmentFileName(
+        sequence: Int64,
+        contentHash: String,
+        container: FolderSegmentContainer
+    ) -> String {
+        String(format: "%020lld-%@", sequence, contentHash) + container.fileExtension
     }
 
     private static func publicationFileName(sequence: Int64, envelopeHash: String) -> String {
@@ -1063,13 +1339,6 @@ public actor FolderSyncTransport: SyncTransport {
             payloadHash: "unavailable"
         )
     }
-}
-
-private struct FolderEnvelopeSegment: Codable {
-    let version: Int
-    let sequence: Int64
-    let writerDeviceHash: String
-    let envelope: SyncEnvelope
 }
 
 private struct FolderTransportCursor: Codable {

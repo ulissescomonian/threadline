@@ -117,7 +117,7 @@ struct SyncFolderSetupSheet: View {
                         .font(.callout.weight(.medium))
                     SecureField("Enter the key saved on the first Mac", text: $recoveryKey)
                         .textFieldStyle(.roundedBorder)
-                    Text("The key unlocks encrypted conversations locally. It is never stored in the shared folder.")
+                    Text("The key unlocks encrypted conversations locally. It is never stored in the shared folder. If this Mac already used this sync space, leave the field empty to reuse the key in its Keychain.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -147,7 +147,7 @@ struct SyncFolderSetupSheet: View {
                     onConfirm(request.intent == .join ? normalizedRecoveryKey : nil)
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(isWorking || (request.intent == .join && normalizedRecoveryKey.isEmpty))
+                .disabled(isWorking)
             }
         }
         .padding(24)

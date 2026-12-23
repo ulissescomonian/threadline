@@ -87,13 +87,30 @@ public struct PlaintextEnvelopeCodec: SyncEnvelopeCodec {
 }
 
 public struct EncryptedEnvelopeCodec: SyncEnvelopeCodec {
-    private let key: SymmetricKey
+    /// Wire formats this codec can emit. Every format remains readable.
+    public enum Format: Sendable {
+        /// Understood by every release since 1.0.
+        case uncompressed
+        /// Understood by releases that support `compressedFormatVersion`.
+        case compressed
 
-    public init(keyData: Data) throws {
+        var logicalVersion: Int {
+            switch self {
+            case .uncompressed: SyncEnvelopeLimits.authenticatedFormatVersion
+            case .compressed: SyncEnvelopeLimits.compressedFormatVersion
+            }
+        }
+    }
+
+    private let key: SymmetricKey
+    private let format: Format
+
+    public init(keyData: Data, format: Format = .compressed) throws {
         guard keyData.count == 32 else {
             throw ThreadlineError.encryption("The master key must contain exactly 32 bytes")
         }
         self.key = SymmetricKey(data: keyData)
+        self.format = format
     }
 
     public func seal(
@@ -106,38 +123,20 @@ public struct EncryptedEnvelopeCodec: SyncEnvelopeCodec {
             guard cleartext.count <= SyncEnvelopeLimits.maximumPayloadBytes else {
                 throw ThreadlineError.invalidPayload("Conversation exceeds the safe sync envelope size limit")
             }
+            // The hash always covers the uncompressed snapshot, so an envelope
+            // keeps one identity regardless of the format that carries it.
             let hash = PlaintextEnvelopeCodec.sha256(cleartext)
-            let envelopeID = "conversation:\(conversation.summary.id):\(hash)"
             let prototype = SyncEnvelope(
-                id: envelopeID,
+                id: "conversation:\(conversation.summary.id):\(hash)",
                 objectType: "conversation",
-                logicalVersion: SyncEnvelopeLimits.authenticatedFormatVersion,
+                logicalVersion: format.logicalVersion,
                 originDeviceID: originDeviceID,
                 createdAt: createdAt,
                 encryptedPayload: Data(),
                 payloadHash: hash
             )
             try PlaintextEnvelopeCodec.validatePayload(conversation, in: prototype)
-            let sealed = try AES.GCM.seal(
-                cleartext,
-                using: key,
-                authenticating: try Self.authenticationData(for: prototype)
-            )
-            guard let combined = sealed.combined else {
-                throw ThreadlineError.encryption("AES-GCM did not produce a combined payload")
-            }
-            guard combined.count <= SyncEnvelopeLimits.maximumPayloadBytes else {
-                throw ThreadlineError.invalidPayload("Encrypted conversation exceeds the safe sync envelope size limit")
-            }
-            return SyncEnvelope(
-                id: envelopeID,
-                objectType: "conversation",
-                logicalVersion: SyncEnvelopeLimits.authenticatedFormatVersion,
-                originDeviceID: originDeviceID,
-                createdAt: createdAt,
-                encryptedPayload: combined,
-                payloadHash: hash
-            )
+            return try encrypt(cleartext, as: prototype)
         } catch let error as ThreadlineError {
             throw error
         } catch {
@@ -146,29 +145,8 @@ public struct EncryptedEnvelopeCodec: SyncEnvelopeCodec {
     }
 
     public func open(_ envelope: SyncEnvelope) throws -> ProviderConversation {
-        try SyncEnvelopeLimits.validate(envelope)
         do {
-            let box = try AES.GCM.SealedBox(combined: envelope.encryptedPayload)
-            let cleartext: Data
-            switch envelope.logicalVersion {
-            case SyncEnvelopeLimits.authenticatedFormatVersion:
-                cleartext = try AES.GCM.open(
-                    box,
-                    using: key,
-                    authenticating: try Self.authenticationData(for: envelope)
-                )
-            case SyncEnvelopeLimits.legacyFormatVersion:
-                // Compatibility path for envelopes emitted before canonical AAD
-                // was introduced. New envelopes never use this format.
-                cleartext = try AES.GCM.open(box, using: key)
-            default:
-                throw ThreadlineError.invalidPayload(
-                    "Unsupported encrypted envelope version: \(envelope.logicalVersion)"
-                )
-            }
-            guard PlaintextEnvelopeCodec.sha256(cleartext) == envelope.payloadHash else {
-                throw ThreadlineError.invalidPayload("Decrypted sync payload failed its integrity check")
-            }
+            let cleartext = try decrypt(envelope)
             let conversation = try Self.decoder.decode(ProviderConversation.self, from: cleartext)
             try PlaintextEnvelopeCodec.validatePayload(conversation, in: envelope)
             return conversation
@@ -177,6 +155,88 @@ public struct EncryptedEnvelopeCodec: SyncEnvelopeCodec {
         } catch {
             throw ThreadlineError.encryption("Could not decrypt conversation: \(error.localizedDescription)")
         }
+    }
+
+    /// Re-encrypts the same authenticated snapshot in another wire format
+    /// without changing its identity, origin, or creation date.
+    public func transcode(_ envelope: SyncEnvelope, to format: Format) throws -> SyncEnvelope {
+        guard envelope.logicalVersion != format.logicalVersion else { return envelope }
+        do {
+            return try encrypt(try decrypt(envelope), as: SyncEnvelope(
+                id: envelope.id,
+                objectType: envelope.objectType,
+                logicalVersion: format.logicalVersion,
+                originDeviceID: envelope.originDeviceID,
+                createdAt: envelope.createdAt,
+                encryptedPayload: Data(),
+                payloadHash: envelope.payloadHash
+            ))
+        } catch let error as ThreadlineError {
+            throw error
+        } catch {
+            throw ThreadlineError.encryption("Could not convert a sync envelope: \(error.localizedDescription)")
+        }
+    }
+
+    private func encrypt(_ cleartext: Data, as prototype: SyncEnvelope) throws -> SyncEnvelope {
+        let body = prototype.logicalVersion == SyncEnvelopeLimits.compressedFormatVersion
+            ? EnvelopeCompression.compress(cleartext)
+            : cleartext
+        let sealed = try AES.GCM.seal(
+            body,
+            using: key,
+            authenticating: try Self.authenticationData(for: prototype)
+        )
+        guard let combined = sealed.combined else {
+            throw ThreadlineError.encryption("AES-GCM did not produce a combined payload")
+        }
+        guard combined.count <= SyncEnvelopeLimits.maximumPayloadBytes else {
+            throw ThreadlineError.invalidPayload("Encrypted conversation exceeds the safe sync envelope size limit")
+        }
+        return SyncEnvelope(
+            id: prototype.id,
+            objectType: prototype.objectType,
+            logicalVersion: prototype.logicalVersion,
+            originDeviceID: prototype.originDeviceID,
+            createdAt: prototype.createdAt,
+            encryptedPayload: combined,
+            payloadHash: prototype.payloadHash
+        )
+    }
+
+    private func decrypt(_ envelope: SyncEnvelope) throws -> Data {
+        try SyncEnvelopeLimits.validate(envelope)
+        let box = try AES.GCM.SealedBox(combined: envelope.encryptedPayload)
+        let cleartext: Data
+        switch envelope.logicalVersion {
+        case SyncEnvelopeLimits.compressedFormatVersion:
+            cleartext = try EnvelopeCompression.decompress(
+                try AES.GCM.open(
+                    box,
+                    using: key,
+                    authenticating: try Self.authenticationData(for: envelope)
+                ),
+                maximumByteCount: SyncEnvelopeLimits.maximumPayloadBytes
+            )
+        case SyncEnvelopeLimits.authenticatedFormatVersion:
+            cleartext = try AES.GCM.open(
+                box,
+                using: key,
+                authenticating: try Self.authenticationData(for: envelope)
+            )
+        case SyncEnvelopeLimits.legacyFormatVersion:
+            // Compatibility path for envelopes emitted before canonical AAD
+            // was introduced. New envelopes never use this format.
+            cleartext = try AES.GCM.open(box, using: key)
+        default:
+            throw ThreadlineError.invalidPayload(
+                "Unsupported encrypted envelope version: \(envelope.logicalVersion)"
+            )
+        }
+        guard PlaintextEnvelopeCodec.sha256(cleartext) == envelope.payloadHash else {
+            throw ThreadlineError.invalidPayload("Decrypted sync payload failed its integrity check")
+        }
+        return cleartext
     }
 
     private static let encoder: JSONEncoder = {

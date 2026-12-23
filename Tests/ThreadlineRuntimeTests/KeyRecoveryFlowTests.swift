@@ -43,6 +43,35 @@ final class KeyRecoveryFlowTests: XCTestCase {
         XCTAssertEqual(persistedJoinerSnapshot.syncSpaceID, created.snapshot.syncSpaceID)
     }
 
+    func testMacWithDeletedSupportFolderRejoinsWithItsKeychainKeyOnly() async throws {
+        let fixture = try RecoveryFixture()
+        defer { fixture.cleanup() }
+        let keychain = InMemoryKeyMaterialStore()
+        let created = try await SyncConfigurationStore(
+            applicationSupportURL: fixture.creatorSupport, keyStore: keychain
+        ).configure(
+            location: .oneDrive, intent: .create, folderURL: fixture.syncFolder, recoveryKey: nil, deviceID: "mac"
+        )
+
+        let rebuilt = SyncConfigurationStore(applicationSupportURL: fixture.joinerSupport, keyStore: keychain)
+        let rejoined = try await rebuilt.configure(
+            location: .oneDrive, intent: .join, folderURL: fixture.syncFolder, recoveryKey: "  ", deviceID: "mac"
+        )
+        XCTAssertEqual(rejoined.snapshot.syncSpaceID, created.snapshot.syncSpaceID)
+
+        let stranger = SyncConfigurationStore(
+            applicationSupportURL: fixture.joinerSupport, keyStore: InMemoryKeyMaterialStore()
+        )
+        do {
+            _ = try await stranger.configure(
+                location: .oneDrive, intent: .join, folderURL: fixture.syncFolder, recoveryKey: nil, deviceID: "other"
+            )
+            XCTFail("A Mac without the key must still provide it")
+        } catch {
+            XCTAssertEqual(error as? SyncConfigurationError, .recoveryKeyRequired)
+        }
+    }
+
     func testWrongRecoveryKeyCannotReplaceOrJoinExistingSpace() async throws {
         let fixture = try RecoveryFixture()
         defer { fixture.cleanup() }

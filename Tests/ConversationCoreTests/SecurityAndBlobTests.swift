@@ -45,7 +45,7 @@ final class SecurityAndBlobTests: XCTestCase {
             payloadHash: envelope.payloadHash
         )
         XCTAssertThrowsError(try codec.open(metadataTampered))
-        XCTAssertEqual(envelope.logicalVersion, SyncEnvelopeLimits.authenticatedFormatVersion)
+        XCTAssertEqual(envelope.logicalVersion, SyncEnvelopeLimits.compressedFormatVersion)
     }
 
     func testRetryPolicyHonorsRetryAfterAndStopsAtAttemptLimit() {

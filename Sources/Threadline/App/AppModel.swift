@@ -88,6 +88,22 @@ final class AppModel {
     var syncConfigurationError: String?
     private(set) var automaticReconciliationError: String?
     var latestRecoveryKey: String?
+    /// Size of the sync space in the cloud folder, refreshed in the background.
+    private(set) var storageUsage: SyncStorageUsage?
+    /// Outcome of the most recent storage-maintenance pass.
+    private(set) var storageCompaction: SyncStorageCompaction?
+    private(set) var isOptimizingStorage = false
+    /// Removing superseded versions deletes files from the user's cloud
+    /// storage, so it stays off until the user turns it on.
+    var optimizesSyncStorage = UserDefaults.standard.bool(forKey: AppModel.optimizesSyncStorageKey) {
+        didSet {
+            guard optimizesSyncStorage != oldValue else { return }
+            UserDefaults.standard.set(optimizesSyncStorage, forKey: Self.optimizesSyncStorageKey)
+            if optimizesSyncStorage {
+                Task { await automaticReconciliationScheduler?.request(.periodic) }
+            }
+        }
+    }
     private(set) var recoverableAction: RecoverableAction?
     @ObservationIgnored let ingestionPresentation = IngestionPresentation()
 
@@ -130,7 +146,16 @@ final class AppModel {
     @ObservationIgnored private var pendingSourceEvents: [SourceFileSystemChanges.Event] = []
     @ObservationIgnored private var automaticSyncFailureCount = 0
     @ObservationIgnored private var automaticSyncNotBefore: Date?
+    /// Set when the user asks to refresh or sync while an automatic run is in
+    /// progress: the follow-up publishes everything instead of waiting for
+    /// active conversations to settle.
+    @ObservationIgnored private var userRequestedFollowUp = false
+    @ObservationIgnored private var storageUsageRefreshedAt: Date?
     private var isAutomaticReconciliationRunning = false
+
+    private static let optimizesSyncStorageKey = "optimizesSyncStorage"
+    /// Upper bound for maintenance inside one automatic run.
+    private static let storageMaintenanceBudget = Duration.seconds(240)
 
     private static let logger = Logger(
         subsystem: "com.ulisses.threadline",
@@ -307,6 +332,7 @@ final class AppModel {
         if isAutomaticReconciliationRunning, !isReconciliationBusy {
             // A user explicitly asked to refresh. Do not let this follow-up
             // inherit an empty FSEvents path set from the automatic run.
+            userRequestedFollowUp = true
             await automaticReconciliationScheduler?.request(.wake)
             return
         }
@@ -334,6 +360,7 @@ final class AppModel {
     func syncNow() async {
         guard let services else { return }
         if isAutomaticReconciliationRunning, !isReconciliationBusy {
+            userRequestedFollowUp = true
             await automaticReconciliationScheduler?.request(.wake)
             return
         }
@@ -377,7 +404,9 @@ final class AppModel {
                     )
                 }
             } else {
-                try await services.syncNow()
+                let policy: SyncPublicationPolicy = userRequestedFollowUp ? .immediate : .settled
+                userRequestedFollowUp = false
+                try await services.syncNow(policy: policy)
             }
             if presentsProgress, syncProgress?.phase != .completed {
                 syncProgress = nil
@@ -530,6 +559,9 @@ final class AppModel {
             recordAutomaticSyncOutcome(syncResult)
         }
         if case .cancelled = syncResult { return }
+        if !syncWasDeferred, case .success = syncResult {
+            await maintainSyncStorage(services)
+        }
         let failures = [
             ingestionResult.failureMessage.map { "Automatic import failed: \($0)" },
             syncResult.failureMessage.map { "Automatic sync failed: \($0)" },
@@ -543,6 +575,56 @@ final class AppModel {
         Self.logger.debug(
             "Automatic reconciliation finished: trigger=\(Self.triggerName(trigger), privacy: .public), milliseconds=\(Self.milliseconds(ContinuousClock.now - startedAt), privacy: .public)"
         )
+    }
+
+    /// Runs inside the automatic reconciliation so it can never overlap an
+    /// import or a synchronization. Large cleanups continue across runs.
+    private func maintainSyncStorage(_ services: ApplicationServices) async {
+        if optimizesSyncStorage {
+            let deadline = ContinuousClock.now + Self.storageMaintenanceBudget
+            isOptimizingStorage = true
+            defer { isOptimizingStorage = false }
+            do {
+                while !Task.isCancelled, optimizesSyncStorage, !userRequestedFollowUp,
+                      ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue,
+                      let pass = try await services.maintainSyncStorage() {
+                    storageCompaction = pass
+                    if pass.removedVersionCount > 0 || pass.requeuedConversationCount > 0 {
+                        storageUsageRefreshedAt = nil
+                    }
+                    if pass.requeuedConversationCount > 0 {
+                        try await services.syncNow(policy: .settled)
+                    }
+                    if pass.isFinished || !pass.outdatedDeviceNames.isEmpty { break }
+                    guard ContinuousClock.now < deadline else {
+                        continueStorageMaintenanceSoon()
+                        break
+                    }
+                }
+            } catch {
+                Self.logger.error(
+                    "Sync storage maintenance stopped: \(error.localizedDescription, privacy: .private(mask: .hash))"
+                )
+            }
+        }
+        await refreshStorageUsage()
+    }
+
+    private func continueStorageMaintenanceSoon() {
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            await self?.automaticReconciliationScheduler?.request(.periodic)
+        }
+    }
+
+    /// Listing a large cloud folder is not free, so the measured size is reused
+    /// for an hour unless maintenance changed it.
+    func refreshStorageUsage() async {
+        guard let services, syncConfiguration?.connectionState == .ready else { return }
+        if let storageUsageRefreshedAt, Date().timeIntervalSince(storageUsageRefreshedAt) < 3_600 { return }
+        storageUsageRefreshedAt = Date()
+        guard let usage = try? await services.syncStorageUsage(), usage != storageUsage else { return }
+        storageUsage = usage
     }
 
     private func waitForInteractiveOperationToFinish() async -> Bool {
@@ -930,6 +1012,9 @@ final class AppModel {
 
     private func rebuildServicesAfterSyncChange() async throws {
         syncProgress = nil
+        storageUsage = nil
+        storageCompaction = nil
+        storageUsageRefreshedAt = nil
         let replacement = try await ApplicationServices.makeDefault()
         services = replacement
         syncConfiguration = await replacement.syncConfigurationSnapshot()

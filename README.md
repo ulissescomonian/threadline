@@ -65,6 +65,9 @@ folders or places its live SQLite database in cloud storage.
 - AES-GCM encryption before Threadline writes conversation data to the folder
 - signed sync-space manifest and encrypted device profiles
 - immutable, idempotent per-device segments and contiguous receive cursors
+- lossless compression before encryption, with a compact binary container
+- optional storage optimization that keeps only the newest version of each
+  conversation this Mac published
 - bounded batches, partial-file protection, quarantine, and safe retry
 - faster catch-up with reusable folder inventories, bounded read-ahead, and
   batched local indexing of verified conversation updates
@@ -552,8 +555,9 @@ and signature before trying again.
 - Start at Login can require approval or be unavailable for a local signature.
 - Recovery-key rotation and strong cryptographic device revocation are not
   implemented.
-- Sync-space compaction is not automatic, so immutable history can grow beyond
-  the latest local snapshot.
+- Storage optimization is off until enabled in **Settings → Sync**, and each Mac
+  optimizes only the history it published. It waits until every active Mac runs
+  Threadline 1.1 or later.
 - Provider migration is coordinated, not a distributed online barrier.
 - Multiple Threadline processes must not share one local database.
 - Local readable data relies on macOS account security and FileVault.

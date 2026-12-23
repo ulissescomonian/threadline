@@ -221,8 +221,7 @@ public actor SyncConfigurationStore {
             )
             presentedRecoveryKey = Self.encodeRecoveryKey(keyData)
         case .join:
-            guard let recoveryKey else { throw SyncConfigurationError.recoveryKeyRequired }
-            keyData = try Self.decodeRecoveryKey(recoveryKey)
+            keyData = try joinKey(recoveryKey: recoveryKey, folderURL: access.url)
             manifest = try FolderSyncManifest.load(from: access.url, keyData: keyData)
             presentedRecoveryKey = nil
         }
@@ -544,6 +543,25 @@ public actor SyncConfigurationStore {
         }
         let root = try validateFolder(url, createIfMissing: false)
         return (ScopedFolderAccess(url: root), try loadKey(for: stored))
+    }
+
+    /// A Mac that already joined this space keeps its key in the Keychain even
+    /// when the app's support folder was deleted. Reuse it so recovering the
+    /// local library does not depend on finding the recovery key again. The
+    /// manifest still has to authenticate with whichever key is returned.
+    private func joinKey(recoveryKey: String?, folderURL: URL) throws -> Data {
+        if let recoveryKey,
+           !recoveryKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return try Self.decodeRecoveryKey(recoveryKey)
+        }
+        let manifest = try FolderSyncManifest.load(from: folderURL, keyData: nil)
+        guard let saved = try keyStore.load(
+            service: Self.keyService,
+            account: keyAccount(manifest.syncSpaceID)
+        ), saved.count == 32, Self.fingerprint(saved) == manifest.keyFingerprint else {
+            throw SyncConfigurationError.recoveryKeyRequired
+        }
+        return saved
     }
 
     private func loadKey(for stored: StoredSyncConfiguration) throws -> Data {

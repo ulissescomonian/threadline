@@ -622,6 +622,7 @@ public actor ApplicationServices {
     }
 
     public func syncNow(
+        policy: SyncPublicationPolicy = .immediate,
         onProgress: @escaping @Sendable (SyncProgress) async -> Void = { _ in }
     ) async throws {
         guard !syncInProgress else {
@@ -677,6 +678,10 @@ public actor ApplicationServices {
                 "This Mac is marked as retired and cannot synchronize until it is reactivated."
             )
         }
+        await transport.updatePeerCapabilities(SyncPeerCapabilities(
+            devices: registrySnapshot.devices,
+            currentDeviceID: deviceRegistry.currentDeviceID
+        ))
         guard await transport.healthCheck() else {
             runtimeIssues = deduplicated(runtimeIssues + [HealthIssue(
                 id: "sync-unavailable",
@@ -882,7 +887,9 @@ public actor ApplicationServices {
             try Task.checkCancellation()
             let pending = try await store.pendingEnvelopes(
                 limit: 100,
-                maximumBytes: SyncEnvelopeLimits.maximumTransportBatchBytes
+                maximumBytes: SyncEnvelopeLimits.maximumTransportBatchBytes,
+                policy: policy,
+                now: Date()
             )
             guard !pending.isEmpty else { break }
             let pendingBytes = Int64(pending.reduce(0) { $0 + $1.encryptedPayload.count })
@@ -952,6 +959,59 @@ public actor ApplicationServices {
         Self.syncLogger.debug(
             "Sync completed: received=\(receivedItemCount, privacy: .public), conversations=\(updatedConversationIDs.count, privacy: .public), superseded=\(supersededVersionCount, privacy: .public), read_ms=\(Int(readingSeconds * 1_000), privacy: .public), apply_ms=\(Int(applyingSeconds * 1_000), privacy: .public)"
         )
+    }
+
+    /// Runs one bounded storage-maintenance pass: removes versions that newer
+    /// ones replace, then queues a few conversations still stored in the older
+    /// format so the next synchronization uploads them compressed.
+    ///
+    /// The caller is responsible for the user's consent. Nothing here touches
+    /// another Mac's files or the provider histories.
+    public func maintainSyncStorage(
+        maximumMarkerReads: Int = 400,
+        maximumRemovals: Int = 2_000,
+        maximumRepublications: Int = 50
+    ) async throws -> SyncStorageCompaction? {
+        guard !syncInProgress else { return nil }
+        let syncLease = try SyncRunLease(
+            at: configuration.applicationSupportURL.appending(path: ".sync-run.lock")
+        )
+        syncInProgress = true
+        defer {
+            syncInProgress = false
+            withExtendedLifetime(syncLease) {}
+        }
+        let registrySnapshot = await deviceRegistry.prepareForSync()
+        guard registrySnapshot.readiness == .ready,
+              registrySnapshot.devices.contains(where: {
+                  $0.id == deviceRegistry.currentDeviceID && !$0.isRetired
+              }) else { return nil }
+        await transport.updatePeerCapabilities(SyncPeerCapabilities(
+            devices: registrySnapshot.devices,
+            currentDeviceID: deviceRegistry.currentDeviceID
+        ))
+        guard var compaction = try await transport.compactOwnHistory(
+            knownPublications: try await store.publishedConversationIDsByEnvelope(),
+            maximumMarkerReads: maximumMarkerReads,
+            maximumRemovals: maximumRemovals
+        ) else { return nil }
+        // Rewriting waits until the history is fully understood. Otherwise the
+        // same conversation could be uploaded again while an even newer
+        // publication of it is still unidentified.
+        if !compaction.hasRemainingWork, !compaction.uncompressedConversationIDs.isEmpty {
+            compaction.requeuedConversationCount = try await store.requeueForRepublication(
+                conversationIDs: compaction.uncompressedConversationIDs,
+                limit: maximumRepublications
+            )
+        }
+        Self.syncLogger.info(
+            "Sync storage pass: removed=\(compaction.removedVersionCount, privacy: .public), bytes=\(compaction.reclaimedByteCount, privacy: .public), unresolved=\(compaction.unresolvedPublicationCount, privacy: .public), uncompressed=\(compaction.uncompressedConversationIDs.count, privacy: .public)"
+        )
+        return compaction
+    }
+
+    public func syncStorageUsage() async throws -> SyncStorageUsage? {
+        try await transport.storageUsage()
     }
 
     private struct TimedSyncPull: Sendable {

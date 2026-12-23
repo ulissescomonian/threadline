@@ -57,6 +57,32 @@ public extension ProviderAdapter {
     }
 }
 
+/// Decides when a changed conversation is worth uploading. Every upload is a
+/// complete snapshot, so publishing each turn of a running session multiplies
+/// traffic without helping the other Macs.
+public struct SyncPublicationPolicy: Sendable, Hashable {
+    public let defersActiveConversations: Bool
+    /// A conversation is settled after this long without changes.
+    public let quietInterval: TimeInterval
+    /// Longest time an active conversation stays behind on other Macs.
+    public let maximumDelay: TimeInterval
+
+    public init(
+        defersActiveConversations: Bool,
+        quietInterval: TimeInterval = 10 * 60,
+        maximumDelay: TimeInterval = 60 * 60
+    ) {
+        self.defersActiveConversations = defersActiveConversations
+        self.quietInterval = quietInterval
+        self.maximumDelay = maximumDelay
+    }
+
+    /// Explicit user requests publish everything.
+    public static let immediate = SyncPublicationPolicy(defersActiveConversations: false)
+    /// Automatic runs wait for conversations to settle.
+    public static let settled = SyncPublicationPolicy(defersActiveConversations: true)
+}
+
 public protocol SyncTransport: Sendable {
     var identifier: String { get }
     func push(_ envelopes: [SyncEnvelope]) async throws
@@ -66,9 +92,29 @@ public protocol SyncTransport: Sendable {
         onProgress: @escaping @Sendable (SyncTransportProgress) async -> Void
     ) async throws -> SyncPullResult
     func healthCheck() async -> Bool
+    /// Tells the transport what the other active Macs can read.
+    func updatePeerCapabilities(_ capabilities: SyncPeerCapabilities) async
+    func storageUsage() async throws -> SyncStorageUsage?
+    /// Removes superseded versions this Mac published. Transports without
+    /// append-only history return `nil`.
+    func compactOwnHistory(
+        knownPublications: [String: String],
+        maximumMarkerReads: Int,
+        maximumRemovals: Int
+    ) async throws -> SyncStorageCompaction?
 }
 
 public extension SyncTransport {
+    func updatePeerCapabilities(_ capabilities: SyncPeerCapabilities) async {}
+
+    func storageUsage() async throws -> SyncStorageUsage? { nil }
+
+    func compactOwnHistory(
+        knownPublications: [String: String],
+        maximumMarkerReads: Int,
+        maximumRemovals: Int
+    ) async throws -> SyncStorageCompaction? { nil }
+
     func pull(
         since cursor: SyncCursor,
         onProgress: @escaping @Sendable (SyncTransportProgress) async -> Void
@@ -106,6 +152,17 @@ public protocol ConversationStore: Sendable {
     func setNotes(_ notes: String, conversationID: String) async throws
     func pendingEnvelopes(limit: Int) async throws -> [SyncEnvelope]
     func pendingEnvelopes(limit: Int, maximumBytes: Int) async throws -> [SyncEnvelope]
+    func pendingEnvelopes(
+        limit: Int,
+        maximumBytes: Int,
+        policy: SyncPublicationPolicy,
+        now: Date
+    ) async throws -> [SyncEnvelope]
+    /// Conversation identifiers of delivered snapshots, by envelope identifier.
+    func publishedConversationIDsByEnvelope() async throws -> [String: String]
+    /// Queues fresh snapshots of conversations this Mac owns, replacing
+    /// published versions that use an older storage format.
+    func requeueForRepublication(conversationIDs: [String], limit: Int) async throws -> Int
     func markEnvelopesAcknowledged(ids: [String]) async throws
     func applyRemote(_ envelopes: [SyncEnvelope]) async throws
     func applyRemoteBatch(
@@ -140,6 +197,19 @@ public extension ConversationStore {
     func loadSyncCursor(transportIdentifier: String) async throws -> SyncCursor { SyncCursor() }
 
     func saveSyncCursor(_ cursor: SyncCursor, transportIdentifier: String) async throws {}
+
+    func pendingEnvelopes(
+        limit: Int,
+        maximumBytes: Int,
+        policy: SyncPublicationPolicy,
+        now: Date
+    ) async throws -> [SyncEnvelope] {
+        try await pendingEnvelopes(limit: limit, maximumBytes: maximumBytes)
+    }
+
+    func publishedConversationIDsByEnvelope() async throws -> [String: String] { [:] }
+
+    func requeueForRepublication(conversationIDs: [String], limit: Int) async throws -> Int { 0 }
 
     func pendingEnvelopes(
         limit: Int,
