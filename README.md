@@ -63,6 +63,8 @@ folders or places its live SQLite database in cloud storage.
 - optional: turn it on in **Settings → Sync** on each Mac
 - recent Claude Code and Codex sessions (30 days) appear in `claude --resume` and
   `codex resume` on every Mac, for the same project folder
+- the most recent sessions arrive first, before the rest of the library, and
+  Settings and the menu bar show how many are still on their way
 - only new content is uploaded when a session grows
 - if both Macs continue the same session, both versions are kept
 - open sessions wait until they have been quiet for 10 minutes

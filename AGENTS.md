@@ -88,7 +88,8 @@ menu-bar-only operation:
 - Start reconciliation from the app itself, never from a window. A login launch
   opens no window and must not become a regular app, even briefly, because the
   Dock would keep its icon among recent applications.
-- Run `ingestAll` followed by `syncNow` on startup and macOS wake.
+- Run `ingestAll`, the exchange of original sessions, and `syncNow`, in this
+  order, on startup and macOS wake.
 - Monitor only Codex `sessions`, Codex `archived_sessions`, and Claude Code
   `projects`; do not create missing provider directories.
 - Reconcile after source writes have been quiet for 15 seconds.
@@ -103,11 +104,16 @@ menu-bar-only operation:
   pending work, including the follow-up scheduled during an automatic run.
 - Storage maintenance runs inside the automatic run after a successful sync, so
   it never overlaps imports or syncs. It requires explicit user consent.
-- The exchange of original sessions runs there too, before maintenance, with its
-  own explicit consent. Received sessions are applied before sharing local ones.
+- The exchange of original sessions has its own explicit consent. It runs before
+  the library synchronizes, newest session first, and does not depend on its
+  result: a library that cannot finish must not hold back the sessions someone
+  wants to continue. Received sessions are applied before sharing local ones, and
+  a provider that refuses several in a row is left alone until the next run.
 - Automatic runs are visually silent: no import banner, sync spinner, progress
   stream, modal, or button dim/undim cycle. Publish one consolidated library
-  update after ingestion and sync, while preserving the current selection.
+  update after ingestion and sync, while preserving the current selection. The
+  only exception is a long exchange of sessions, whose counters change at most
+  once a second in Settings and the menu bar panel.
 - Store automatic failures separately from manual action errors. A later cycle
   clears the automatic error only after both ingestion and sync succeed.
 - `Sync Now` remains the explicit user-visible path and preserves progress and

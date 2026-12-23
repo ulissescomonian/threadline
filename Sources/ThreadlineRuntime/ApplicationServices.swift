@@ -1042,7 +1042,10 @@ public actor ApplicationServices {
     ///
     /// The caller is responsible for the user's consent, because this adds
     /// sessions from other Macs to the histories of Claude Code and Codex.
-    public func continueSessions(immediately: Bool) async throws -> SessionContinuitySummary? {
+    public func continueSessions(
+        immediately: Bool,
+        onProgress: @escaping @Sendable (SessionContinuitySummary) async -> Void = { _ in }
+    ) async throws -> SessionContinuitySummary? {
         guard let sessionContinuity, !syncInProgress else { return nil }
         let syncLease = try SyncRunLease(
             at: configuration.applicationSupportURL.appending(path: ".sync-run.lock")
@@ -1057,7 +1060,9 @@ public actor ApplicationServices {
               registrySnapshot.devices.contains(where: {
                   $0.id == deviceRegistry.currentDeviceID && !$0.isRetired
               }) else { return nil }
-        return try await sessionContinuity.run(devices: registrySnapshot.devices, immediately: immediately)
+        return try await sessionContinuity.run(
+            devices: registrySnapshot.devices, immediately: immediately, onProgress: onProgress
+        )
     }
 
     public func stopSharingSessions() async throws {

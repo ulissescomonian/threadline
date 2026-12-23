@@ -1333,6 +1333,36 @@ final class SQLiteConversationStoreTests: XCTestCase {
         XCTAssertEqual(detail?.events.count, 3)
     }
 
+    /// Sessions arrive before the library, so a Mac may import one from the
+    /// provider's folder before it receives the published conversation.
+    func testAReceivedSessionImportedBeforeTheLibraryArrivesStaysOneConversation() async throws {
+        for authoritativeDeviceID in [nil, "mini"] as [String?] {
+            let book = try StoreFixture(deviceID: "book")
+            let codec = PlaintextEnvelopeCodec()
+            defer { book.cleanup() }
+            try await book.store.migrate()
+            if let authoritativeDeviceID {
+                let database = try SQLiteConnection(path: book.directory.appendingPathComponent("library.sqlite").path)
+                try database.execute(
+                    "INSERT INTO store_metadata(key, text_value) VALUES(?, ?)",
+                    bindings: [.text("threadline.authoritative-device.v1"), .text(authoritativeDeviceID)]
+                )
+            }
+            try await book.store.upsert(Self.conversation(fingerprint: "same", originDeviceID: "book"))
+            try await book.store.applyRemote([try codec.seal(
+                Self.conversation(fingerprint: "same", originDeviceID: "mini"),
+                originDeviceID: "mini", createdAt: Date(timeIntervalSince1970: 1_501)
+            )])
+            let all = try await book.store.listConversations(query: nil, provider: nil, favoritesOnly: false)
+            XCTAssertEqual(all.count, 1)
+            XCTAssertNotEqual(all.first?.status, .divergent)
+            let importedAgain = try await book.store.upsertIfChanged(
+                Self.conversation(fingerprint: "same", originDeviceID: "book")
+            )
+            XCTAssertFalse(importedAgain)
+        }
+    }
+
     func testTheAuthoritativeMacStillReceivesUpdatesToSessionsFromOtherMacs() async throws {
         let fixture = try StoreFixture(deviceID: "mini")
         let codec = PlaintextEnvelopeCodec()

@@ -199,6 +199,64 @@ final class SessionContinuityTests: XCTestCase {
         XCTAssertEqual(requested, 2)
     }
 
+    func testALongExchangeStartsWithTheNewestSessionAndReportsItsProgress() async throws {
+        let mini = try Mac("mini", self), book = try Mac("book", self)
+        for number in 0..<6 {
+            try mini.writeCodex(
+                "019a0000-0000-7000-8000-00000000000\(number)", ["\(number)"],
+                at: start.addingTimeInterval(TimeInterval(number) * -600)
+            )
+        }
+        _ = try await mini.run()
+        let reports = Reports()
+        let newest = book.codexSessions
+        let finished = try await book.run { progress in
+            let names = FileManager.default.enumerator(at: newest, includingPropertiesForKeys: nil)?
+                .compactMap { ($0 as? URL)?.lastPathComponent }.filter { $0.hasSuffix(".jsonl") } ?? []
+            await reports.add(progress, names)
+        }
+        let counts = await reports.values.map { [$0.0.receivedCount, $0.0.incomingCount] }
+        XCTAssertEqual(counts, (0..<6).map { [$0, 6 - $0] })
+        let first = await reports.values[1].1
+        XCTAssertEqual(first.count, 1)
+        XCTAssertTrue(first[0].hasSuffix("0.jsonl"), "The most recent session arrives first")
+        XCTAssertEqual(finished.incomingCount, 0)
+        XCTAssertEqual(finished.receivedCount, 6)
+
+        try mini.writeCodex("019a0000-0000-7000-8000-000000000009", ["9"], at: start)
+        _ = try await mini.run()
+        _ = try await book.run { await reports.add($0, []) }
+        let total = await reports.values.count
+        XCTAssertEqual(total, 6, "An everyday update stays silent")
+    }
+
+    func testAProviderThatDeliversNothingIsLeftAloneUntilTheNextRun() async throws {
+        let mini = try Mac("mini", self), book = try Mac("book", self)
+        for number in 0..<8 {
+            try mini.writeCodex("019a0000-0000-7000-8000-00000000000\(number)", ["\(number)"], at: start)
+        }
+        _ = try await mini.run()
+        let aside = root.appending(path: "aside", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: aside, withIntermediateDirectories: true)
+        let files = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil)?.allObjects as? [URL]
+        let blocks = (files ?? []).filter { $0.pathExtension == "tlblock" }
+        for block in blocks { try FileManager.default.moveItem(at: block, to: aside.appending(path: block.lastPathComponent)) }
+        let reports = Reports()
+        let waiting = try await book.run { await reports.add($0, []) }
+        XCTAssertEqual(waiting.waitingForDownloadCount, 8)
+        XCTAssertEqual(waiting.incomingCount, 0)
+        let attempts = await reports.values.count
+        XCTAssertEqual(attempts, SessionContinuity.maximumConsecutiveFailures + 1)
+        for block in blocks { try FileManager.default.moveItem(at: aside.appending(path: block.lastPathComponent), to: block) }
+        let received = try await book.run()
+        XCTAssertEqual(received.receivedCount, 8)
+    }
+
+    private actor Reports {
+        private(set) var values: [(SessionContinuitySummary, [String])] = []
+        func add(_ summary: SessionContinuitySummary, _ names: [String]) { values.append((summary, names)) }
+    }
+
     private actor Listing {
         private(set) var requestCount = 0
         private var fails = false
@@ -268,13 +326,16 @@ final class SessionContinuityTests: XCTestCase {
         private let folder: URL
         private let space: URL
 
-        func run(immediately: Bool = false) async throws -> SessionContinuitySummary {
+        func run(
+            immediately: Bool = false,
+            onProgress: @escaping @Sendable (SessionContinuitySummary) async -> Void = { _ in }
+        ) async throws -> SessionContinuitySummary {
             try await continuity.run(devices: ["mini", "book"].map {
                 RegisteredDevice(
                     id: $0, displayName: "This Mac", systemVersion: "test", appVersion: "1.1.0",
                     registeredAt: Date(timeIntervalSince1970: 1), lastSeenAt: Date(timeIntervalSince1970: 1)
                 )
-            }, immediately: immediately)
+            }, immediately: immediately, onProgress: onProgress)
         }
 
         func sharedByteCount() async throws -> Int64 { try await mirror.ownTranscripts().reduce(0) { $0 + $1.byteCount } }

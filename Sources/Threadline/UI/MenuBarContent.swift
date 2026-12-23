@@ -245,6 +245,11 @@ private struct MenuStatusHeader: View {
                 )
                 .help("Open Sync settings")
             }
+            if status.mood != .attention, let sessionLine = model.sessionContinuityStatus.menuLine {
+                HeaderLink(text: sessionLine, action: nil, perform: openSettings)
+                    .help("Claude Code and Codex sessions you can continue on another Mac")
+                    .padding(.top, -6)
+            }
         }
     }
 

@@ -17,6 +17,8 @@ public struct SessionContinuitySummary: Sendable, Hashable {
     public var inUseCount = 0
     /// Sessions whose blocks have not been downloaded yet.
     public var waitingForDownloadCount = 0
+    /// Sessions from other Macs that the current run has not reached yet.
+    public var incomingCount = 0
 
     public init() {}
 }
@@ -34,6 +36,11 @@ public actor SessionContinuity {
     public static let defaultUploadBudget: Int64 = 256 * 1_024 * 1_024
     /// The first exchange takes long, so its sessions appear along the way.
     static let listingInterval: TimeInterval = 60
+    /// Everyday runs handle a few sessions and finish before a count helps.
+    static let minimumReportedCount = 5
+    /// A provider that refuses this many sessions in a row is left alone until
+    /// the next run, so it cannot hold back the library behind it.
+    static let maximumConsecutiveFailures = 3
     private static let maximumStateByteCount = 16 * 1_024 * 1_024
 
     /// Contains session identifiers and sizes, never conversation content.
@@ -74,7 +81,8 @@ public actor SessionContinuity {
     public func run(
         devices: [RegisteredDevice],
         immediately: Bool,
-        maximumUploadByteCount: Int64 = SessionContinuity.defaultUploadBudget
+        maximumUploadByteCount: Int64 = SessionContinuity.defaultUploadBudget,
+        onProgress: @escaping @Sendable (SessionContinuitySummary) async -> Void = { _ in }
     ) async throws -> SessionContinuitySummary {
         let providers = providers.filter(\.isAvailable)
         guard !providers.isEmpty else { return SessionContinuitySummary() }
@@ -92,7 +100,10 @@ public actor SessionContinuity {
             destinations[files.provider] = Destination(files: files, locations: inventory.locations)
         }
         if state.unlisted == nil { state.unlisted = state.received.isEmpty ? [] : Set(destinations.keys) }
-        try await receive(from: devices, into: &destinations, oldest: oldest, state: &state, summary: &summary)
+        try await receive(
+            from: devices, into: &destinations, oldest: oldest,
+            state: &state, summary: &summary, onProgress: onProgress
+        )
         try await refreshLists(of: destinations, oldest: oldest, state: &state)
         try saveState(state)
         try await share(
@@ -124,63 +135,82 @@ public actor SessionContinuity {
         into destinations: inout [ProviderKind: Destination],
         oldest: Date,
         state: inout State,
-        summary: inout SessionContinuitySummary
+        summary: inout SessionContinuitySummary,
+        onProgress: @Sendable (SessionContinuitySummary) async -> Void
     ) async throws {
         var lastListing = Date()
         let active = devices.filter { !$0.isRetired }
         let names = Dictionary(active.map { ($0.id, $0.displayName) }, uniquingKeysWith: { first, _ in first })
+        var incoming: [(deviceID: String, transcript: MirroredTranscript)] = []
         for remote in await mirror.remoteTranscripts(deviceIDs: active.map(\.id)) {
-            let recent = remote.transcripts
-                .filter { $0.modifiedAt >= oldest }
-                .sorted { $0.modifiedAt > $1.modifiedAt }
-            for transcript in recent {
-                try Task.checkCancellation()
+            for transcript in remote.transcripts where transcript.modifiedAt >= oldest
                 // Waits until the provider is used on this Mac.
-                guard let destination = destinations[transcript.provider] else { continue }
-                let key = "\(remote.deviceID)|\(transcript.sessionID)"
-                let version = Self.version(of: transcript)
-                guard state.handled[key] != version else { continue }
-                let incoming = IncomingSession(
-                    sessionID: transcript.sessionID, relativePath: transcript.relativePath,
-                    modifiedAt: transcript.modifiedAt, deviceID: remote.deviceID,
-                    deviceName: Self.versionLabel(for: names[remote.deviceID])
-                )
-                let outcome: SessionIntegration
-                do {
-                    outcome = try await integrate(transcript, incoming, into: destination, known: state.known)
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch ThreadlineError.invalidPayload {
-                    // Repeating the same rejected version cannot succeed.
-                    Self.logger.error("A shared session was rejected")
-                    state.handled[key] = version
-                    continue
-                } catch {
-                    summary.waitingForDownloadCount += 1
-                    continue
-                }
-                switch outcome {
-                case .deferred:
-                    summary.inUseCount += 1
-                    continue
-                case .unchanged, .removedHere:
-                    break
-                case .installed(let session), .extended(let session), .keptBoth(let session):
-                    destinations[transcript.provider]?.locations[session.sessionID] = session.url
-                    state.known.insert(session.sessionID)
-                    state.received[session.sessionID] = session.byteCount
-                    state.unlisted?.insert(transcript.provider)
-                    summary.updatedCount += 1
-                }
-                state.handled[key] = version
-                // An interruption must not lose track of a file already written.
-                try saveState(state)
-                if Date().timeIntervalSince(lastListing) >= Self.listingInterval {
-                    try await refreshLists(of: destinations, oldest: oldest, state: &state)
-                    lastListing = Date()
-                }
+                && destinations[transcript.provider] != nil
+                && state.handled[Self.key(remote.deviceID, transcript)] != Self.version(of: transcript) {
+                incoming.append((remote.deviceID, transcript))
             }
         }
+        // The sessions someone is most likely to continue arrive first.
+        incoming.sort { $0.transcript.modifiedAt > $1.transcript.modifiedAt }
+        let reportsProgress = incoming.count >= Self.minimumReportedCount
+        var consecutiveFailures = 0
+        for (position, (deviceID, transcript)) in incoming.enumerated() {
+            try Task.checkCancellation()
+            summary.incomingCount = incoming.count - position
+            if reportsProgress {
+                summary.receivedCount = state.received.count
+                await onProgress(summary)
+            }
+            guard consecutiveFailures < Self.maximumConsecutiveFailures else {
+                summary.waitingForDownloadCount += summary.incomingCount
+                break
+            }
+            guard let destination = destinations[transcript.provider] else { continue }
+            let key = Self.key(deviceID, transcript)
+            let version = Self.version(of: transcript)
+            let session = IncomingSession(
+                sessionID: transcript.sessionID, relativePath: transcript.relativePath,
+                modifiedAt: transcript.modifiedAt, deviceID: deviceID,
+                deviceName: Self.versionLabel(for: names[deviceID])
+            )
+            let outcome: SessionIntegration
+            do {
+                outcome = try await integrate(transcript, session, into: destination, known: state.known)
+                consecutiveFailures = 0
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch ThreadlineError.invalidPayload {
+                // Repeating the same rejected version cannot succeed.
+                Self.logger.error("A shared session was rejected")
+                state.handled[key] = version
+                continue
+            } catch {
+                summary.waitingForDownloadCount += 1
+                consecutiveFailures += 1
+                continue
+            }
+            switch outcome {
+            case .deferred:
+                summary.inUseCount += 1
+                continue
+            case .unchanged, .removedHere:
+                break
+            case .installed(let local), .extended(let local), .keptBoth(let local):
+                destinations[transcript.provider]?.locations[local.sessionID] = local.url
+                state.known.insert(local.sessionID)
+                state.received[local.sessionID] = local.byteCount
+                state.unlisted?.insert(transcript.provider)
+                summary.updatedCount += 1
+            }
+            state.handled[key] = version
+            // An interruption must not lose track of a file already written.
+            try saveState(state)
+            if Date().timeIntervalSince(lastListing) >= Self.listingInterval {
+                try await refreshLists(of: destinations, oldest: oldest, state: &state)
+                lastListing = Date()
+            }
+        }
+        summary.incomingCount = 0
     }
 
     /// A provider that cannot answer now is asked again in the next run.
@@ -288,6 +318,10 @@ public actor SessionContinuity {
     private func saveState(_ state: State) throws {
         try JSONEncoder().encode(state).write(to: stateURL, options: [.atomic])
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stateURL.path)
+    }
+
+    private static func key(_ deviceID: String, _ transcript: MirroredTranscript) -> String {
+        "\(deviceID)|\(transcript.sessionID)"
     }
 
     private static func version(of transcript: MirroredTranscript) -> String {

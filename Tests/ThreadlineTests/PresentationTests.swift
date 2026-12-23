@@ -137,6 +137,31 @@ final class PresentationTests: XCTestCase {
         )
     }
 
+    // MARK: Sessions
+
+    func testSessionStatusCountsWhileReceivingAndSettlesAfterwards() {
+        var summary = SessionContinuitySummary()
+        summary.receivedCount = 90
+        summary.incomingCount = 270
+        let receiving = SessionContinuityStatus(summary: summary, isEnabled: true, error: nil)
+        XCTAssertEqual(receiving.fraction, 0.25)
+        XCTAssertEqual(receiving.menuLine, "Receiving sessions: 90 of 360")
+        XCTAssertTrue(receiving.detail.contains("90 of 360"))
+
+        summary.incomingCount = 0
+        summary.sharedCount = 12
+        let settled = SessionContinuityStatus(summary: summary, isEnabled: true, error: nil)
+        XCTAssertNil(settled.fraction)
+        XCTAssertEqual(settled.detail, "12 shared · 90 received")
+        XCTAssertEqual(settled.menuLine, "Sessions: 12 shared, 90 received")
+
+        summary.waitingForDownloadCount = 3
+        let waiting = SessionContinuityStatus(summary: summary, isEnabled: true, error: nil)
+        XCTAssertEqual(waiting.menuLine, "Sessions: 3 still on their way")
+        XCTAssertNil(SessionContinuityStatus(summary: summary, isEnabled: false, error: nil).menuLine)
+        XCTAssertNil(SessionContinuityStatus(summary: nil, isEnabled: true, error: nil).menuLine)
+    }
+
     // MARK: Helpers
 
     private func event(

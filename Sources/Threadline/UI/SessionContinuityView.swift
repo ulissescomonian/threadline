@@ -12,19 +12,24 @@ struct SessionContinuityView: View {
     }
 
     var body: some View {
+        let status = model.sessionContinuityStatus
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Continue on Another Mac")
                     .font(.callout.weight(.semibold))
-                Text(SessionContinuityStatus(
-                    summary: model.sessionContinuity,
-                    isEnabled: model.continuesSessions,
-                    error: model.sessionContinuityError
-                ).detail)
+                Text(status.detail)
                     .font(.caption)
                     .monospacedDigit()
                     .foregroundStyle(model.sessionContinuityError == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
                     .fixedSize(horizontal: false, vertical: true)
+                if let fraction = status.fraction {
+                    ProgressView(value: fraction)
+                        .progressViewStyle(.linear)
+                        .controlSize(.small)
+                        .frame(maxWidth: 260)
+                        .padding(.top, 4)
+                        .accessibilityHidden(true)
+                }
             }
             .accessibilityElement(children: .combine)
             Spacer(minLength: 0)
@@ -61,28 +66,64 @@ struct SessionContinuityView: View {
     }
 }
 
+extension AppModel {
+    var sessionContinuityStatus: SessionContinuityStatus {
+        SessionContinuityStatus(
+            summary: sessionContinuity, isEnabled: continuesSessions, error: sessionContinuityError
+        )
+    }
+}
+
 struct SessionContinuityStatus: Equatable {
+    /// Full sentence for Settings.
     let detail: String
+    /// One line for the menu bar, or `nil` when there is nothing to tell.
+    let menuLine: String?
+    /// Part of the other Macs' sessions that already arrived, while receiving.
+    let fraction: Double?
 
     init(summary: SessionContinuitySummary?, isEnabled: Bool, error: String?) {
         guard isEnabled || error != nil else {
             detail = "Resume recent Claude Code and Codex sessions from your other Macs."
+            menuLine = nil
+            fraction = nil
             return
         }
         if let error {
             detail = error
+            menuLine = "Sessions could not be exchanged."
+            fraction = nil
             return
         }
         guard let summary else {
-            detail = "Starts after the next automatic sync."
+            detail = "Checking for sessions…"
+            menuLine = nil
+            fraction = nil
             return
         }
-        var parts = ["\(summary.sharedCount.formatted()) shared", "\(summary.receivedCount.formatted()) received"]
+        let received = summary.receivedCount
+        if summary.incomingCount > 0 {
+            let total = received + summary.incomingCount
+            let progress = "\(received.formatted()) of \(total.formatted())"
+            detail = "Receiving \(progress) sessions from your other Macs. The most recent arrive first."
+            menuLine = "Receiving sessions: \(progress)"
+            fraction = Double(received) / Double(total)
+            return
+        }
+        fraction = nil
+        var parts = ["\(summary.sharedCount.formatted()) shared", "\(received.formatted()) received"]
         if summary.pendingCount > 0 { parts.append("\(summary.pendingCount.formatted()) left to upload") }
         if summary.waitingForDownloadCount > 0 {
             parts.append("\(summary.waitingForDownloadCount.formatted()) waiting for the cloud provider")
         }
         if summary.inUseCount > 0 { parts.append("\(summary.inUseCount.formatted()) in use on this Mac") }
         detail = parts.joined(separator: " · ")
+        menuLine = if summary.waitingForDownloadCount > 0 {
+            "Sessions: \(summary.waitingForDownloadCount.formatted()) still on their way"
+        } else if summary.pendingCount > 0 {
+            "Sessions: \(summary.pendingCount.formatted()) left to upload"
+        } else {
+            "Sessions: \(summary.sharedCount.formatted()) shared, \(received.formatted()) received"
+        }
     }
 }

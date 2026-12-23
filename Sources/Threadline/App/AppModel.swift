@@ -108,6 +108,7 @@ final class AppModel {
     private(set) var sessionContinuity: SessionContinuitySummary?
     private(set) var sessionContinuityError: String?
     private(set) var isStoppingSessionContinuity = false
+    @ObservationIgnored private var sessionProgressShownAt: ContinuousClock.Instant?
     /// Adds files to the histories of Claude Code and Codex, so it stays off
     /// until the user turns it on.
     private(set) var continuesSessions = UserDefaults.standard.bool(forKey: AppModel.continuesSessionsKey)
@@ -382,7 +383,8 @@ final class AppModel {
             presentsProgress: true,
             automaticTrigger: nil
         )
-        if continuesSessions, case .success = result {
+        if case .cancelled = result { return }
+        if continuesSessions {
             // Sessions are exchanged by the automatic run, which never overlaps.
             userRequestedFollowUp = true
             await automaticReconciliationScheduler?.request(.wake)
@@ -411,11 +413,15 @@ final class AppModel {
         }
     }
 
-    /// Runs inside the automatic reconciliation, after conversations synchronize.
+    /// Runs inside the automatic reconciliation, before the library
+    /// synchronizes: these are the conversations someone wants to continue now,
+    /// and a library that cannot finish must not hold them back.
     private func continueSessions(_ services: ApplicationServices, immediately: Bool) async {
         guard continuesSessions, !Task.isCancelled else { return }
         do {
-            guard let summary = try await services.continueSessions(immediately: immediately) else { return }
+            guard let summary = try await services.continueSessions(immediately: immediately, onProgress: {
+                [weak self] progress in await self?.showSessionProgress(progress)
+            }) else { return }
             if summary != sessionContinuity {
                 sessionContinuity = summary
                 storageUsageRefreshedAt = nil
@@ -429,6 +435,14 @@ final class AppModel {
                 "Session exchange stopped: \(error.localizedDescription, privacy: .private(mask: .hash))"
             )
         }
+    }
+
+    /// Only the counters of a long exchange change, at a calm pace.
+    private func showSessionProgress(_ progress: SessionContinuitySummary) {
+        let now = ContinuousClock.now
+        if let sessionProgressShownAt, now - sessionProgressShownAt < .seconds(1) { return }
+        sessionProgressShownAt = now
+        if progress != sessionContinuity { sessionContinuity = progress }
     }
 
     private func synchronize(
@@ -603,7 +617,10 @@ final class AppModel {
             sourceChangeHasNoLocalWork = false
         }
         let syncWasDeferred = sourceChangeHasNoLocalWork || shouldDeferAutomaticSync()
-        let sharesSessionsImmediately = userRequestedFollowUp
+        if !sourceChangeHasNoLocalWork {
+            await continueSessions(services, immediately: userRequestedFollowUp)
+            guard !Task.isCancelled else { return }
+        }
         let syncResult: ReconciliationStepResult
         if syncWasDeferred {
             syncResult = .success
@@ -622,7 +639,6 @@ final class AppModel {
         }
         if case .cancelled = syncResult { return }
         if !syncWasDeferred, case .success = syncResult {
-            await continueSessions(services, immediately: sharesSessionsImmediately)
             await maintainSyncStorage(services)
         }
         let failures = [
