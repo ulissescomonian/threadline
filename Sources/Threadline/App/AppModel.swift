@@ -639,7 +639,8 @@ final class AppModel {
                 let usage = try await services.syncStorageUsage()
                 // The sync location may have changed while measuring.
                 guard let self, self.services === services else { return }
-                self.storageUsageRefreshedAt = Date()
+                // A disconnected transport has no size to reuse for an hour.
+                self.storageUsageRefreshedAt = usage == nil ? nil : Date()
                 if usage != self.storageUsage { self.storageUsage = usage }
             } catch {
                 Self.syncSetupLogger.error(
@@ -1083,6 +1084,12 @@ final class AppModel {
         storageUsageTask = nil
         let replacement = try await ApplicationServices.makeDefault()
         services = replacement
+        // Settings may have asked the previous services while these were being
+        // prepared, which takes longer than a minute for a large library.
+        storageUsage = nil
+        storageUsageRefreshedAt = nil
+        storageUsageTask?.cancel()
+        storageUsageTask = nil
         syncConfiguration = await replacement.syncConfigurationSnapshot()
         deviceSnapshot = await replacement.devicesSnapshot(refreshRemote: true)
         await reload(refreshSelectedDetail: true)
