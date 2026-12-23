@@ -233,7 +233,8 @@ public actor ApplicationServices {
             deviceID: deviceID,
             envelopeCodec: codec,
             queuesForSync: folderConfiguration != nil
-                || (cloudKitAuthorized && keyResolution.cloudReady)
+                || (cloudKitAuthorized && keyResolution.cloudReady),
+            syncSpaceIdentifier: folderConfiguration.map { FolderSyncTransport.identifier(for: $0.manifest) }
         )
         try await store.migrate()
 

@@ -9,6 +9,7 @@ public actor SQLiteConversationStore: ConversationStore {
     private nonisolated let reader: ConversationReader?
     private let envelopeCodec: any SyncEnvelopeCodec
     private let queuesForSync: Bool
+    private let syncSpaceIdentifier: String?
     private var cachedIntegrityCheck: (result: String, checkedAtUptime: TimeInterval)?
     internal private(set) var integrityCheckExecutionCount = 0
     internal private(set) var remoteBatchCommitCount = 0
@@ -18,13 +19,15 @@ public actor SQLiteConversationStore: ConversationStore {
         databaseURL: URL,
         deviceID: String,
         envelopeCodec: any SyncEnvelopeCodec,
-        queuesForSync: Bool = true
+        queuesForSync: Bool = true,
+        syncSpaceIdentifier: String? = nil
     ) throws {
         try self.init(
             databasePath: databaseURL.path,
             deviceID: deviceID,
             envelopeCodec: envelopeCodec,
-            queuesForSync: queuesForSync
+            queuesForSync: queuesForSync,
+            syncSpaceIdentifier: syncSpaceIdentifier
         )
     }
 
@@ -32,7 +35,8 @@ public actor SQLiteConversationStore: ConversationStore {
         databasePath: String,
         deviceID: String,
         envelopeCodec: any SyncEnvelopeCodec,
-        queuesForSync: Bool = true
+        queuesForSync: Bool = true,
+        syncSpaceIdentifier: String? = nil
     ) throws {
         guard !deviceID.isEmpty else {
             throw ThreadlineError.database("A non-empty device identifier is required")
@@ -43,6 +47,7 @@ public actor SQLiteConversationStore: ConversationStore {
         reader = databasePath == ":memory:" ? nil : ConversationReader(path: databasePath)
         self.envelopeCodec = envelopeCodec
         self.queuesForSync = queuesForSync
+        self.syncSpaceIdentifier = syncSpaceIdentifier
     }
 
     public func migrate() async throws {
@@ -367,6 +372,7 @@ public actor SQLiteConversationStore: ConversationStore {
             throw ThreadlineError.database("This SQLite build does not provide FTS5")
         }
         if queuesForSync {
+            try requeueOwnConversationsAfterSyncSpaceChange()
             try promoteLocalOnlyConversationsToOutbox()
             try retryQuarantinedEnvelopes(limit: 100)
         } else {
@@ -1150,6 +1156,43 @@ public actor SQLiteConversationStore: ConversationStore {
         return result
     }
 
+    /// Delivery state describes one sync space. Another space starts without
+    /// this Mac's conversations, and envelopes sealed for the previous one use
+    /// a key that the new one does not know.
+    private func requeueOwnConversationsAfterSyncSpaceChange() throws {
+        guard let syncSpaceIdentifier else { return }
+        let previous = try metadataText(key: Self.syncSpaceMetadataKey)
+        guard previous != syncSpaceIdentifier else { return }
+        // Libraries from earlier releases never recorded their space, but the
+        // pull cursor of each space they used is still there.
+        let hasOwnCursor = try metadataText(
+            key: Self.syncCursorKey(transportIdentifier: syncSpaceIdentifier)
+        ) != nil
+        let usedAnotherSpace = try previous != nil || (!hasOwnCursor && database.scalarInt(
+            "SELECT COUNT(*) FROM store_metadata WHERE key LIKE ?",
+            bindings: [.text("\(Self.syncCursorMetadataNamespace).%")]
+        ) > 0)
+        try database.transaction {
+            if usedAnotherSpace {
+                try database.execute("DELETE FROM sync_outbox")
+                try database.execute(
+                    """
+                    UPDATE conversations SET sync_availability = ?
+                    WHERE origin_device_id = ? AND sync_availability IN (?, ?, ?)
+                    """,
+                    bindings: [
+                        .text(SyncAvailability.localOnly.rawValue),
+                        .text(deviceID),
+                        .text(SyncAvailability.queued.rawValue),
+                        .text(SyncAvailability.uploaded.rawValue),
+                        .text(SyncAvailability.acknowledged.rawValue),
+                    ]
+                )
+            }
+            try setMetadataText(syncSpaceIdentifier, key: Self.syncSpaceMetadataKey)
+        }
+    }
+
     private func promoteLocalOnlyConversationsToOutbox() throws {
         let conversationIDs = try database.rows(
             "SELECT id FROM conversations WHERE sync_availability = ? ORDER BY updated_at ASC, id ASC",
@@ -1723,6 +1766,7 @@ public actor SQLiteConversationStore: ConversationStore {
     // ran the v4 draft and already persisted its cursor.
     private static let providerIngestCursorMetadataNamespace = "threadline.ingest-cursor.v5"
     private static let syncCursorMetadataNamespace = "threadline.cursor.v1"
+    private static let syncSpaceMetadataKey = "threadline.sync-space.v1"
     private static let integrityCheckCacheInterval: TimeInterval = 24 * 60 * 60
     private static let integrityCheckDateMetadataKey = "database_integrity_checked_at"
     static let integrityCheckResultMetadataKey = "database_integrity_result"

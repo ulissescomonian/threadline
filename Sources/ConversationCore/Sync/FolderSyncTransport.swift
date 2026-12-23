@@ -60,7 +60,7 @@ public actor FolderSyncTransport: SyncTransport {
                 processorCount: ProcessInfo.processInfo.activeProcessorCount
             )
         }
-        identifier = "folder-v1:\(manifest.syncSpaceID)"
+        identifier = Self.identifier(for: manifest)
     }
 
     init(
@@ -85,7 +85,11 @@ public actor FolderSyncTransport: SyncTransport {
             maximumConcurrentReads: maximumConcurrentReads,
             timeout: segmentReadTimeout
         )
-        identifier = "folder-v1:\(manifest.syncSpaceID)"
+        identifier = Self.identifier(for: manifest)
+    }
+
+    public static func identifier(for manifest: FolderSyncManifest) -> String {
+        "folder-v1:\(manifest.syncSpaceID)"
     }
 
     public func updatePeerCapabilities(_ capabilities: SyncPeerCapabilities) async {

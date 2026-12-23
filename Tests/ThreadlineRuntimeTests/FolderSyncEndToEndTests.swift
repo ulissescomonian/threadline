@@ -93,6 +93,60 @@ final class FolderSyncEndToEndTests: XCTestCase {
         )
     }
 
+    func testStartingOverInANewSpacePublishesEverythingWithTheNewKey() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(
+            path: "ThreadlineStartOver-\(UUID().uuidString)",
+            directoryHint: .isDirectory
+        )
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func services(_ deviceID: String, space: String, key: Data) async throws
+            -> (ApplicationServices, SQLiteConversationStore) {
+            let support = root.appending(path: deviceID, directoryHint: .isDirectory)
+            let folder = root.appending(path: space, directoryHint: .isDirectory)
+            for directory in [support, folder] {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
+            let manifest = try FileManager.default.fileExists(atPath: folder.appending(path: "manifest.json").path)
+                ? FolderSyncManifest.load(from: folder, keyData: key)
+                : FolderSyncManifest.create(at: folder, keyData: key, createdByDeviceID: deviceID)
+            let store = try SQLiteConversationStore(
+                databaseURL: support.appending(path: "Threadline.sqlite"),
+                deviceID: deviceID,
+                envelopeCodec: EncryptedEnvelopeCodec(keyData: key),
+                syncSpaceIdentifier: FolderSyncTransport.identifier(for: manifest)
+            )
+            try await store.migrate()
+            let services = makeServices(
+                support: support,
+                deviceID: deviceID,
+                store: store,
+                transport: FolderSyncTransport(
+                    rootURL: folder, manifest: manifest, currentDeviceID: deviceID, keyData: key
+                ),
+                registry: makeRegistry(
+                    id: deviceID, name: deviceID, root: folder, support: support,
+                    key: key, fingerprint: manifest.keyFingerprint
+                )
+            )
+            return (services, store)
+        }
+
+        let oldKey = Data(repeating: 0x11, count: 32)
+        let newKey = Data(repeating: 0x22, count: 32)
+        let (before, library) = try await services("mac-a", space: "old", key: oldKey)
+        try await library.upsert(conversation(originDeviceID: "mac-a"))
+        try await before.syncNow()
+        try FileManager.default.removeItem(at: root.appending(path: "old"))
+
+        let (after, _) = try await services("mac-a", space: "new", key: newKey)
+        try await after.syncNow()
+        let (other, otherLibrary) = try await services("mac-b", space: "new", key: newKey)
+        try await other.syncNow()
+        let received = try await otherLibrary.conversation(id: "end-to-end-conversation")
+        XCTAssertEqual(received?.events.map(\.text), ["Visible only after local decryption"])
+    }
+
     private func makeStore(
         at support: URL,
         deviceID: String,

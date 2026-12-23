@@ -374,6 +374,68 @@ final class SQLiteConversationStoreTests: XCTestCase {
         XCTAssertEqual(promotedDetail.notes, "Preserved local note")
     }
 
+    func testAnotherSyncSpaceReceivesEverythingThisMacHadAlreadyDelivered() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ThreadlineSpaceChangeTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        func open(_ space: String?) async throws -> SQLiteConversationStore {
+            let store = try SQLiteConversationStore(
+                databaseURL: directory.appendingPathComponent("library.sqlite"),
+                deviceID: "mini",
+                envelopeCodec: PlaintextEnvelopeCodec(),
+                syncSpaceIdentifier: space
+            )
+            try await store.migrate()
+            return store
+        }
+        func pendingCount(_ store: SQLiteConversationStore) async throws -> Int {
+            try await store.pendingEnvelopes(limit: 10).count
+        }
+
+        // A library from a release that did not record its space.
+        let legacy = try await open(nil)
+        try await legacy.upsert(Self.conversation())
+        try await legacy.markEnvelopesAcknowledged(ids: legacy.pendingEnvelopes(limit: 10).map(\.id))
+        try await legacy.saveSyncCursor(SyncCursor(), transportIdentifier: "folder-v1:a")
+        let sameSpace = try await pendingCount(open("folder-v1:a"))
+        XCTAssertEqual(sameSpace, 0, "Updating must not upload the library again")
+
+        let moved = try await open("folder-v1:b")
+        let afterChange = try await pendingCount(moved)
+        XCTAssertEqual(afterChange, 1)
+        try await moved.markEnvelopesAcknowledged(ids: moved.pendingEnvelopes(limit: 10).map(\.id))
+        let reopened = try await pendingCount(open("folder-v1:b"))
+        XCTAssertEqual(reopened, 0, "The change is handled once")
+
+        // Conversations from another Mac are published by that Mac.
+        let inspection = try SQLiteConnection(path: directory.appendingPathComponent("library.sqlite").path)
+        try inspection.execute("UPDATE conversations SET origin_device_id = 'other', sync_availability = 'availableOffline'")
+        let remoteOnly = try await pendingCount(open("folder-v1:c"))
+        XCTAssertEqual(remoteOnly, 0)
+    }
+
+    func testLegacyLibraryJoiningADifferentSpaceIsRecognizedByItsCursor() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ThreadlineSpaceChangeTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("library.sqlite")
+        let legacy = try SQLiteConversationStore(
+            databaseURL: url, deviceID: "mini", envelopeCodec: PlaintextEnvelopeCodec()
+        )
+        try await legacy.migrate()
+        try await legacy.upsert(Self.conversation())
+        try await legacy.markEnvelopesAcknowledged(ids: legacy.pendingEnvelopes(limit: 10).map(\.id))
+        try await legacy.saveSyncCursor(SyncCursor(), transportIdentifier: "folder-v1:a")
+
+        let joined = try SQLiteConversationStore(
+            databaseURL: url, deviceID: "mini", envelopeCodec: PlaintextEnvelopeCodec(),
+            syncSpaceIdentifier: "folder-v1:b"
+        )
+        try await joined.migrate()
+        let pending = try await joined.pendingEnvelopes(limit: 10)
+        XCTAssertEqual(pending.count, 1)
+    }
+
     func testMigrationCreatesFilterOrderingIndexes() async throws {
         let fixture = try StoreFixture(deviceID: "mini")
         defer { fixture.cleanup() }
