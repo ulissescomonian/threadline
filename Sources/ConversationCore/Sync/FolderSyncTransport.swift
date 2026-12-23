@@ -18,6 +18,9 @@ public actor FolderSyncTransport: SyncTransport {
     /// Conversation identifiers already read from this Mac's own publication
     /// markers, keyed by marker file name. Markers are immutable.
     private var resolvedPublications: [String: String] = [:]
+    /// Damaged publications that no file can identify. They are always kept,
+    /// and they must not hold back the rest of the maintenance.
+    private var unidentifiablePublications = Set<String>()
     /// Until every active Mac is known to read compact segments, publish the
     /// format that all releases understand.
     private var peers = SyncPeerCapabilities(outdatedDeviceNames: [""])
@@ -815,7 +818,8 @@ public actor FolderSyncTransport: SyncTransport {
             .filter { !retired.contains($0.0) }
             .sorted { $0.0 > $1.0 }
         var unresolved: [URL] = []
-        for (_, url) in markers where resolvedPublications[url.lastPathComponent] == nil {
+        for (_, url) in markers where resolvedPublications[url.lastPathComponent] == nil
+            && !unidentifiablePublications.contains(url.lastPathComponent) {
             if let hash = Self.publicationEnvelopeHash(from: url.lastPathComponent),
                let conversationID = conversationsByEnvelopeHash[hash] {
                 resolvedPublications[url.lastPathComponent] = conversationID
@@ -823,17 +827,29 @@ public actor FolderSyncTransport: SyncTransport {
                 unresolved.append(url)
             }
         }
-        for (name, conversationID) in try await readPublishedConversationIDs(
+        let read = try await readPublishedConversationIDs(
             Array(unresolved.prefix(max(0, maximumMarkerReads)))
-        ) {
-            resolvedPublications[name] = conversationID
+        )
+        resolvedPublications.merge(read.conversationIDs) { _, latest in latest }
+        for name in read.damagedNames {
+            try Task.checkCancellation()
+            switch await identifyPublication(
+                named: name,
+                segment: Self.publicationSequence(from: name).flatMap { segments[$0] }
+            ) {
+            case .conversation(let id): resolvedPublications[name] = id
+            case .unidentifiable: unidentifiablePublications.insert(name)
+            case .unavailable: break
+            }
         }
 
         var newest: [String: Int64] = [:]
         var superseded: [Int64] = []
         for (sequence, url) in markers {
             guard let conversationID = resolvedPublications[url.lastPathComponent] else {
-                result.unresolvedPublicationCount += 1
+                if !unidentifiablePublications.contains(url.lastPathComponent) {
+                    result.unresolvedPublicationCount += 1
+                }
                 continue
             }
             if newest[conversationID] != nil {
@@ -924,14 +940,51 @@ public actor FolderSyncTransport: SyncTransport {
         cachedSegmentFileCount = 0
     }
 
-    private func readPublishedConversationIDs(_ urls: [URL]) async throws -> [String: String] {
+    private enum PublicationIdentity {
+        case conversation(String)
+        case unidentifiable
+        /// The provider has not delivered the file; a later pass tries again.
+        case unavailable
+    }
+
+    /// A marker can reach the folder empty or truncated. Its segment carries the
+    /// same envelope identifier and is verified against its own content address.
+    private func identifyPublication(named name: String, segment: URL?) async -> PublicationIdentity {
+        guard let segment, let sequence = Self.publicationSequence(from: name) else { return .unidentifiable }
+        switch await segmentReadExecutor.read(
+            at: segment,
+            maximumByteCount: FolderSyncLimits.maximumSegmentBytes,
+            reader: segmentDataReader
+        ) {
+        case .data(let data):
+            guard let envelope = try? Self.decodeSegment(
+                data: data,
+                at: segment,
+                expectedSequence: sequence,
+                expectedDeviceHash: currentDeviceDirectoryName
+            ),
+                FolderSyncFileSystem.sha256(Data(envelope.id.utf8)) == Self.publicationEnvelopeHash(from: name),
+                let conversationID = Self.conversationID(fromEnvelopeID: envelope.id)
+            else { return .unidentifiable }
+            return .conversation(conversationID)
+        case .failure:
+            return .unidentifiable
+        case .transientFailure, .cancelled:
+            return .unavailable
+        }
+    }
+
+    private func readPublishedConversationIDs(
+        _ urls: [URL]
+    ) async throws -> (conversationIDs: [String: String], damagedNames: [String]) {
         let executor = segmentReadExecutor
         var output: [String: String] = [:]
+        var damaged: [String] = []
         let width = max(1, min(FolderSyncLimits.maximumConcurrentSegmentReads, readParallelism()))
         for start in stride(from: 0, to: urls.count, by: width) {
             try Task.checkCancellation()
             let batch = urls[start..<min(start + width, urls.count)]
-            await withTaskGroup(of: (String, String?).self) { group in
+            await withTaskGroup(of: (String, String?, Bool).self) { group in
                 for url in batch {
                     group.addTask {
                         let read = await executor.read(
@@ -939,23 +992,30 @@ public actor FolderSyncTransport: SyncTransport {
                             maximumByteCount: FolderSyncLimits.maximumPublicationMarkerBytes,
                             reader: FolderSyncFileSystem.readImmutableData
                         )
-                        guard case .data(let data) = read,
-                              let marker = try? FolderSyncFileSystem.decoder.decode(
+                        let data: Data
+                        switch read {
+                        case .data(let value): data = value
+                        case .failure: return (url.lastPathComponent, nil, true)
+                        case .transientFailure, .cancelled: return (url.lastPathComponent, nil, false)
+                        }
+                        guard let marker = try? FolderSyncFileSystem.decoder.decode(
                                 FolderPublicationMarker.self, from: data
                               ),
                               marker.sequence == Self.publicationSequence(from: url.lastPathComponent),
                               marker.envelopeHash == Self.publicationEnvelopeHash(from: url.lastPathComponent),
-                              marker.envelopeHash == FolderSyncFileSystem.sha256(Data(marker.envelopeID.utf8))
-                        else { return (url.lastPathComponent, nil) }
-                        return (url.lastPathComponent, Self.conversationID(fromEnvelopeID: marker.envelopeID))
+                              marker.envelopeHash == FolderSyncFileSystem.sha256(Data(marker.envelopeID.utf8)),
+                              let conversationID = Self.conversationID(fromEnvelopeID: marker.envelopeID)
+                        else { return (url.lastPathComponent, nil, true) }
+                        return (url.lastPathComponent, conversationID, false)
                     }
                 }
-                for await (name, conversationID) in group {
+                for await (name, conversationID, isDamaged) in group {
                     if let conversationID { output[name] = conversationID }
+                    if isDamaged { damaged.append(name) }
                 }
             }
         }
-        return output
+        return (output, damaged)
     }
 
     /// Envelope identifiers are `conversation:<conversation id>:<sha256>`, and

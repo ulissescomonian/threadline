@@ -198,6 +198,55 @@ final class FolderSyncCompactionTests: XCTestCase {
         XCTAssertTrue(rest.isFinished)
     }
 
+    func testEmptyMarkerIsIdentifiedFromItsSegment() async throws {
+        let space = try CompactionSpace()
+        defer { space.cleanup() }
+        let writer = await space.transport("writer")
+        for revision in 1...3 {
+            try await writer.push([try space.seal(compactionConversation(id: "a", origin: "writer", revision: revision))])
+        }
+        try Data().write(to: space.files("published")[1])
+        let result = try await space.transport("writer").compact()
+        XCTAssertEqual(result.removedVersionCount, 2)
+        XCTAssertTrue(result.isFinished)
+        XCTAssertEqual(try space.names("segments").map { Int($0.prefix(20)) }, [3])
+    }
+
+    func testDamagedMarkerWaitsForASegmentThatIsNotDownloaded() async throws {
+        let space = try CompactionSpace()
+        defer { space.cleanup() }
+        let writer = await space.transport("writer")
+        for revision in 1...3 {
+            try await writer.push([try space.seal(compactionConversation(id: "a", origin: "writer", revision: revision))])
+        }
+        try Data().write(to: space.files("published")[1])
+        let offline = FolderSyncTransport(
+            rootURL: space.root, manifest: space.manifest, currentDeviceID: "writer", keyData: space.key,
+            segmentDataReader: { _, _ in throw POSIXError(.ETIMEDOUT) }
+        )
+        await offline.updatePeerCapabilities(SyncPeerCapabilities())
+        let result = try await offline.compact()
+        XCTAssertEqual(result.unresolvedPublicationCount, 1)
+        XCTAssertFalse(result.isFinished)
+        XCTAssertEqual(try space.names("segments").map { Int($0.prefix(20)) }, [2, 3])
+    }
+
+    func testUnidentifiablePublicationIsKeptWithoutHoldingBackTheRest() async throws {
+        let space = try CompactionSpace()
+        defer { space.cleanup() }
+        let writer = await space.transport("writer")
+        for revision in 1...3 {
+            try await writer.push([try space.seal(compactionConversation(id: "a", origin: "writer", revision: revision))])
+        }
+        try Data().write(to: space.files("published")[0])
+        try Data("damaged".utf8).write(to: space.files("segments")[0])
+        let result = try await space.transport("writer").compact()
+        XCTAssertEqual(result.removedVersionCount, 1)
+        XCTAssertEqual(result.unresolvedPublicationCount, 0)
+        XCTAssertTrue(result.isFinished)
+        XCTAssertEqual(try space.names("segments").map { Int($0.prefix(20)) }, [1, 3])
+    }
+
     func testMissingReplacementFileKeepsOlderVersions() async throws {
         let space = try CompactionSpace()
         defer { space.cleanup() }
