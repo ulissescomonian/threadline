@@ -642,8 +642,8 @@ public actor FolderSyncTransport: SyncTransport {
             if let date = currentModificationDate {
                 segmentModificationDates[deviceHash] = date
             }
-            if !forceFullScan,
-               let head = try advisoryHead(at: deviceURL, deviceHash: deviceHash),
+            let head = forceFullScan ? nil : try advisoryHead(at: deviceURL, deviceHash: deviceHash)
+            if let head,
                (watermarks[deviceHash] ?? 0) >= head.maximumSequence,
                knownSegmentModificationDates[deviceHash] == currentModificationDate {
                 // A valid head proves only that there is no *known* later
@@ -658,7 +658,10 @@ public actor FolderSyncTransport: SyncTransport {
             let grouped: [Int64: [FolderPendingCandidate]]
             if !forceFullScan,
                let cached = segmentInventories[deviceHash],
-               cached.modificationDate == currentModificationDate {
+               cached.modificationDate == currentModificationDate,
+               // Cloud providers can add downloaded files without touching the
+               // folder's date. A list that lacks the announced segment is old.
+               head.map({ cached.sequences[$0.maximumSequence] != nil }) ?? true {
                 grouped = cached.sequences
             } else {
                 grouped = try segmentFilesBySequence(at: segmentsURL)

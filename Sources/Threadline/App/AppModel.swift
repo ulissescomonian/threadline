@@ -151,6 +151,7 @@ final class AppModel {
     /// active conversations to settle.
     @ObservationIgnored private var userRequestedFollowUp = false
     @ObservationIgnored private var storageUsageRefreshedAt: Date?
+    @ObservationIgnored private var storageUsageTask: Task<Void, Never>?
     private var isAutomaticReconciliationRunning = false
 
     private static let optimizesSyncStorageKey = "optimizesSyncStorage"
@@ -627,9 +628,28 @@ final class AppModel {
     func refreshStorageUsage() async {
         guard let services, syncConfiguration?.connectionState == .ready else { return }
         if let storageUsageRefreshedAt, Date().timeIntervalSince(storageUsageRefreshedAt) < 3_600 { return }
-        storageUsageRefreshedAt = Date()
-        guard let usage = try? await services.syncStorageUsage(), usage != storageUsage else { return }
-        storageUsage = usage
+        if let storageUsageTask {
+            await storageUsageTask.value
+            return
+        }
+        // Not a child of the view's task: closing Settings must not cancel the
+        // measurement and leave the size unknown until the next hour.
+        let task = Task { [weak self] in
+            do {
+                let usage = try await services.syncStorageUsage()
+                // The sync location may have changed while measuring.
+                guard let self, self.services === services else { return }
+                self.storageUsageRefreshedAt = Date()
+                if usage != self.storageUsage { self.storageUsage = usage }
+            } catch {
+                Self.syncSetupLogger.error(
+                    "Storage measurement failed: \(SyncSetupDiagnostics.code(for: error), privacy: .public)"
+                )
+            }
+        }
+        storageUsageTask = task
+        await task.value
+        if storageUsageTask == task { storageUsageTask = nil }
     }
 
     private func waitForInteractiveOperationToFinish() async -> Bool {
@@ -1059,11 +1079,15 @@ final class AppModel {
         storageUsage = nil
         storageCompaction = nil
         storageUsageRefreshedAt = nil
+        storageUsageTask?.cancel()
+        storageUsageTask = nil
         let replacement = try await ApplicationServices.makeDefault()
         services = replacement
         syncConfiguration = await replacement.syncConfigurationSnapshot()
         deviceSnapshot = await replacement.devicesSnapshot(refreshRemote: true)
         await reload(refreshSelectedDetail: true)
+        // The Settings view is already on screen and does not ask again.
+        Task { await refreshStorageUsage() }
     }
 
     func retryLastAction() async {

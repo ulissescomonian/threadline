@@ -112,6 +112,33 @@ final class FolderSyncCompactionTests: XCTestCase {
         XCTAssertEqual(try space.names("segments").last?.prefix(20), "00000000000000000007")
     }
 
+    func testNewSegmentsArriveEvenWhenTheProviderKeepsTheFolderDate() async throws {
+        let space = try CompactionSpace()
+        defer { space.cleanup() }
+        let writer = await space.transport("writer")
+        let reader = await space.transport("reader")
+        let segments = space.device.appending(path: "segments", directoryHint: .isDirectory)
+        let date = Date(timeIntervalSince1970: 1_790_000_000)
+        func keepDate() throws {
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: segments.path)
+        }
+
+        try await writer.push([try space.seal(compactionConversation(id: "a", origin: "writer", revision: 1))])
+        try keepDate()
+        let first = try await reader.pull(since: SyncCursor())
+        XCTAssertEqual(first.envelopes.count, 1)
+        // Fills the list the reader keeps for an unchanged folder.
+        try await writer.push([try space.seal(compactionConversation(id: "b", origin: "writer", revision: 1))])
+        try keepDate()
+        let second = try await reader.pull(since: first.cursor)
+        XCTAssertEqual(second.envelopes.count, 1)
+
+        try await writer.push([try space.seal(compactionConversation(id: "c", origin: "writer", revision: 1))])
+        try keepDate()
+        let third = try await reader.pull(since: second.cursor)
+        XCTAssertEqual(third.envelopes.count, 1, "The announced segment must be found without a new folder date")
+    }
+
     func testUploadsListTheFolderOnceUntilSomethingElseChangesIt() async throws {
         let space = try CompactionSpace()
         defer { space.cleanup() }
