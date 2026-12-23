@@ -58,6 +58,17 @@ folders or places its live SQLite database in cloud storage.
 - incremental source fingerprints and bounded concurrent parsing
 - local notes, favorites, and deterministic conflict forks
 
+### Continue on another Mac
+
+- optional: turn it on in **Settings → Sync** on each Mac
+- recent Claude Code sessions (30 days) appear in `claude --resume` on every Mac,
+  in the same project folder
+- only new content is uploaded when a session grows
+- if both Macs continue the same session, both versions are kept
+- open sessions wait until they have been quiet for 10 minutes
+- subagent transcripts and tool result attachments are not shared, and Codex
+  sessions are not supported yet
+
 ### Encrypted multi-Mac sync
 
 - explicit Local Only, iCloud Drive, OneDrive, and Google Drive choices
@@ -387,7 +398,9 @@ material already copied to it cannot be recalled.
 
 ## Privacy and security boundaries
 
-- Provider histories are read-only inputs.
+- Provider histories are read-only inputs. The optional **Continue on Another
+  Mac** only adds sessions, or new lines to a quiet one. It never changes or
+  deletes what is already there.
 - The local SQLite database contains readable conversation text and relies on
   macOS account security; FileVault is recommended.
 - Search indexes remain local to each Mac.

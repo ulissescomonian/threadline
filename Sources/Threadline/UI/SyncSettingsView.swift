@@ -67,6 +67,7 @@ struct SyncSettingsView: View {
             if model.syncConfiguration?.connectionState == .ready,
                model.syncConfiguration?.location == selectedLocation {
                 SyncStorageView(model: model)
+                SessionContinuityView(model: model)
             }
 
             if let error = model.syncConfigurationError {

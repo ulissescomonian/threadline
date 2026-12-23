@@ -1388,11 +1388,17 @@ public actor SQLiteConversationStore: ConversationStore {
     ) throws -> ProviderConversation? {
         let authoritativeDeviceID = try metadataText(key: Self.authoritativeDeviceMetadataKey)
         if authoritativeDeviceID == deviceID {
+            // Only this Mac's own sessions are protected. The ones that started
+            // elsewhere still need the updates made there.
             let existingSessionCount = try database.scalarInt(
-                "SELECT COUNT(*) FROM conversations WHERE provider = ? AND provider_session_id = ?",
+                """
+                SELECT COUNT(*) FROM conversations
+                WHERE provider = ? AND provider_session_id = ? AND origin_device_id = ?
+                """,
                 bindings: [
                     .text(incoming.summary.provider.rawValue),
                     .text(incoming.summary.providerSessionID),
+                    .text(deviceID),
                 ]
             )
             if existingSessionCount > 0 { return nil }
@@ -1462,6 +1468,10 @@ public actor SQLiteConversationStore: ConversationStore {
         if localOriginDeviceID == incoming.summary.originDeviceID {
             return incoming.summary.updatedAt.timeIntervalSince1970 >= localUpdated ? incoming : nil
         }
+        // A session resumed on another Mac keeps its history, so the longer
+        // version replaces the shorter one. Only a real split keeps both.
+        if try continuesLocalVersion(incoming) { return incoming }
+        if try isContainedInLocalVersion(incoming) { return nil }
 
         try database.execute(
             "UPDATE conversations SET status = ? WHERE id = ?",
@@ -1508,6 +1518,36 @@ public actor SQLiteConversationStore: ConversationStore {
             sourceFingerprint: incoming.sourceFingerprint,
             sourceSchemaVersion: incoming.sourceSchemaVersion
         )
+    }
+
+    private static let messageRoles: Set<MessageRole> = [.user, .assistant]
+
+    private func continuesLocalVersion(_ incoming: ProviderConversation) throws -> Bool {
+        let last = try database.rows(
+            """
+            SELECT timestamp, content_hash FROM events
+            WHERE conversation_id = ? AND role IN ('user', 'assistant') ORDER BY sequence DESC LIMIT 1
+            """,
+            bindings: [.text(incoming.summary.id)]
+        ).first
+        guard let timestamp = last?[safe: 0]?.double, let hash = last?[safe: 1]?.string else { return false }
+        return incoming.events.contains {
+            Self.messageRoles.contains($0.role) && $0.contentHash == hash
+                && abs($0.timestamp.timeIntervalSince1970 - timestamp) < 0.002
+        }
+    }
+
+    private func isContainedInLocalVersion(_ incoming: ProviderConversation) throws -> Bool {
+        guard let last = incoming.events.last(where: { Self.messageRoles.contains($0.role) }) else { return false }
+        return try database.scalarInt(
+            """
+            SELECT COUNT(*) FROM events
+            WHERE conversation_id = ? AND content_hash = ? AND ABS(timestamp - ?) < 0.002
+            """,
+            bindings: [
+                .text(incoming.summary.id), .text(last.contentHash), .real(last.timestamp.timeIntervalSince1970),
+            ]
+        ) > 0
     }
 
     private func isAuthoritativeSession(_ conversation: ProviderConversation) throws -> Bool {

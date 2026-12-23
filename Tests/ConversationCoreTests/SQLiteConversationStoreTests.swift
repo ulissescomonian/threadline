@@ -1274,14 +1274,16 @@ final class SQLiteConversationStoreTests: XCTestCase {
             title: "Local continuation",
             updatedAt: Date(timeIntervalSince1970: 2_000),
             fingerprint: "local-new",
-            originDeviceID: "book"
+            originDeviceID: "book",
+            additionalEventText: "Local answer"
         )
         try await local.store.upsert(localConversation)
 
         let remoteConversation = Self.conversation(
             title: "Remote continuation",
             updatedAt: Date(timeIntervalSince1970: 1_500),
-            fingerprint: "remote-old"
+            fingerprint: "remote-old",
+            additionalEventText: "Remote answer"
         )
         let envelope = try remoteCodec.seal(
             remoteConversation,
@@ -1299,7 +1301,59 @@ final class SQLiteConversationStoreTests: XCTestCase {
         XCTAssertTrue(fork.id.hasPrefix("conversation-1:fork:"))
         XCTAssertEqual(fork.status, .divergent)
         let forkDetail = try await local.store.conversation(id: fork.id)
-        XCTAssertEqual(forkDetail?.events.count, 2)
+        XCTAssertEqual(forkDetail?.events.count, 3)
+    }
+
+    func testASessionContinuedOnAnotherMacReplacesTheShorterVersionWithoutAConflict() async throws {
+        let local = try StoreFixture(deviceID: "book")
+        let codec = PlaintextEnvelopeCodec()
+        defer { local.cleanup() }
+        try await local.store.migrate()
+        try await local.store.upsert(Self.conversation(fingerprint: "short", originDeviceID: "book"))
+
+        let longer = Self.conversation(
+            title: "Continued", updatedAt: Date(timeIntervalSince1970: 1_500), fingerprint: "long",
+            originDeviceID: "mini", additionalEventText: "Answer from the other Mac"
+        )
+        try await local.store.applyRemote([
+            try codec.seal(longer, originDeviceID: "mini", createdAt: Date(timeIntervalSince1970: 1_501)),
+        ])
+        let shorter = Self.conversation(
+            title: "Late copy", updatedAt: Date(timeIntervalSince1970: 1_600), fingerprint: "late",
+            originDeviceID: "studio"
+        )
+        try await local.store.applyRemote([
+            try codec.seal(shorter, originDeviceID: "studio", createdAt: Date(timeIntervalSince1970: 1_601)),
+        ])
+
+        let all = try await local.store.listConversations(query: nil, provider: nil, favoritesOnly: false)
+        XCTAssertEqual(all.map(\.title), ["Continued"])
+        XCTAssertNotEqual(all.first?.status, .divergent)
+        let detail = try await local.store.conversation(id: "conversation-1")
+        XCTAssertEqual(detail?.events.count, 3)
+    }
+
+    func testTheAuthoritativeMacStillReceivesUpdatesToSessionsFromOtherMacs() async throws {
+        let fixture = try StoreFixture(deviceID: "mini")
+        let codec = PlaintextEnvelopeCodec()
+        defer { fixture.cleanup() }
+        try await fixture.store.migrate()
+        let database = try SQLiteConnection(path: fixture.directory.appendingPathComponent("library.sqlite").path)
+        try database.execute(
+            "INSERT INTO store_metadata(key, text_value) VALUES(?, ?)",
+            bindings: [.text("threadline.authoritative-device.v1"), .text("mini")]
+        )
+        for (title, seconds) in [("First", 1_100.0), ("Second", 1_200.0)] {
+            try await fixture.store.applyRemote([try codec.seal(
+                Self.conversation(
+                    title: title, updatedAt: Date(timeIntervalSince1970: seconds), fingerprint: title,
+                    originDeviceID: "book"
+                ),
+                originDeviceID: "book", createdAt: Date(timeIntervalSince1970: seconds)
+            )])
+        }
+        let updated = try await fixture.store.conversation(id: "conversation-1")
+        XCTAssertEqual(updated?.summary.title, "Second")
     }
 
     func testRemoteDivergenceAfterTransportAcknowledgementStillCreatesFork() async throws {
@@ -1312,7 +1366,8 @@ final class SQLiteConversationStoreTests: XCTestCase {
             title: "Acknowledged local branch",
             updatedAt: Date(timeIntervalSince1970: 2_000),
             fingerprint: "local-acknowledged",
-            originDeviceID: "book"
+            originDeviceID: "book",
+            additionalEventText: "Local answer"
         ))
         let pending = try await local.store.pendingEnvelopes(limit: 10)
         try await local.store.markEnvelopesAcknowledged(ids: pending.map(\.id))
@@ -1321,7 +1376,8 @@ final class SQLiteConversationStoreTests: XCTestCase {
             title: "Remote branch after ACK",
             updatedAt: Date(timeIntervalSince1970: 2_500),
             fingerprint: "remote-after-ack",
-            originDeviceID: "mini"
+            originDeviceID: "mini",
+            additionalEventText: "Remote answer"
         )
         try await local.store.applyRemote([
             try remoteCodec.seal(remote, originDeviceID: "mini", createdAt: Date(timeIntervalSince1970: 2_501))
@@ -1484,7 +1540,7 @@ final class SQLiteConversationStoreTests: XCTestCase {
                 kind: .assistantMessage,
                 role: .assistant,
                 text: text,
-                contentHash: "hash-\(offset + 3)",
+                contentHash: "hash-\(offset + 3)-\(text)",
                 sourceDeviceID: "mini"
             ))
         }

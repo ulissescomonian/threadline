@@ -104,6 +104,13 @@ final class AppModel {
             }
         }
     }
+    /// Result of the most recent exchange of resumable sessions.
+    private(set) var sessionContinuity: SessionContinuitySummary?
+    private(set) var sessionContinuityError: String?
+    private(set) var isStoppingSessionContinuity = false
+    /// Adds files to Claude Code's own history, so it stays off until the user
+    /// turns it on.
+    private(set) var continuesSessions = UserDefaults.standard.bool(forKey: AppModel.continuesSessionsKey)
     private(set) var recoverableAction: RecoverableAction?
     @ObservationIgnored let ingestionPresentation = IngestionPresentation()
 
@@ -155,6 +162,7 @@ final class AppModel {
     private var isAutomaticReconciliationRunning = false
 
     private static let optimizesSyncStorageKey = "optimizesSyncStorage"
+    static let continuesSessionsKey = "continuesSessions"
     /// Upper bound for maintenance inside one automatic run.
     private static let storageMaintenanceBudget = Duration.seconds(240)
 
@@ -367,13 +375,60 @@ final class AppModel {
             return
         }
         guard !isReconciliationBusy else { return }
-        _ = await synchronize(
+        let result = await synchronize(
             services: services,
             reportErrors: true,
             reloadAfterward: true,
             presentsProgress: true,
             automaticTrigger: nil
         )
+        if continuesSessions, case .success = result {
+            // Sessions are exchanged by the automatic run, which never overlaps.
+            userRequestedFollowUp = true
+            await automaticReconciliationScheduler?.request(.wake)
+        }
+    }
+
+    func setContinuesSessions(_ isEnabled: Bool) async {
+        guard isEnabled != continuesSessions else { return }
+        sessionContinuityError = nil
+        if isEnabled {
+            continuesSessions = true
+            UserDefaults.standard.set(true, forKey: Self.continuesSessionsKey)
+            userRequestedFollowUp = true
+            await automaticReconciliationScheduler?.request(.wake)
+            return
+        }
+        isStoppingSessionContinuity = true
+        defer { isStoppingSessionContinuity = false }
+        do {
+            try await services?.stopSharingSessions()
+            continuesSessions = false
+            sessionContinuity = nil
+            UserDefaults.standard.set(false, forKey: Self.continuesSessionsKey)
+        } catch {
+            sessionContinuityError = error.localizedDescription
+        }
+    }
+
+    /// Runs inside the automatic reconciliation, after conversations synchronize.
+    private func continueSessions(_ services: ApplicationServices, immediately: Bool) async {
+        guard continuesSessions, !Task.isCancelled else { return }
+        do {
+            guard let summary = try await services.continueSessions(immediately: immediately) else { return }
+            if summary != sessionContinuity {
+                sessionContinuity = summary
+                storageUsageRefreshedAt = nil
+            }
+            if sessionContinuityError != nil { sessionContinuityError = nil }
+        } catch is CancellationError {
+            return
+        } catch {
+            sessionContinuityError = error.localizedDescription
+            Self.logger.error(
+                "Session exchange stopped: \(error.localizedDescription, privacy: .private(mask: .hash))"
+            )
+        }
     }
 
     private func synchronize(
@@ -548,6 +603,7 @@ final class AppModel {
             sourceChangeHasNoLocalWork = false
         }
         let syncWasDeferred = sourceChangeHasNoLocalWork || shouldDeferAutomaticSync()
+        let sharesSessionsImmediately = userRequestedFollowUp
         let syncResult: ReconciliationStepResult
         if syncWasDeferred {
             syncResult = .success
@@ -566,6 +622,7 @@ final class AppModel {
         }
         if case .cancelled = syncResult { return }
         if !syncWasDeferred, case .success = syncResult {
+            await continueSessions(services, immediately: sharesSessionsImmediately)
             await maintainSyncStorage(services)
         }
         let failures = [

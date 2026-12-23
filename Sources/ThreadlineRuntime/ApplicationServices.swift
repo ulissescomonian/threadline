@@ -101,6 +101,7 @@ public actor ApplicationServices {
     private var syncInProgress = false
     private let receivePrefetchAllowed: @Sendable () -> Bool
     private let stalledPullRetryDelays: [Duration]
+    private let sessionContinuity: SessionContinuity?
 
     /// About two minutes in total: cloud providers often withhold downloads for
     /// a while after a burst, and then deliver the same files normally.
@@ -322,7 +323,17 @@ public actor ApplicationServices {
             transportDisplayName: transportDisplayName,
             syncConfigurationStore: syncConfigurationStore,
             folderAccess: folderConfiguration?.access,
-            syncCursor: cursor
+            syncCursor: cursor,
+            sessionContinuity: try folderConfiguration.map { folder in
+                SessionContinuity(
+                    mirror: try FolderTranscriptMirror(
+                        rootURL: folder.access.url, manifest: folder.manifest,
+                        currentDeviceID: deviceID, keyData: folder.keyData
+                    ),
+                    files: ClaudeSessionFiles(claudeHomeURL: configuration.claudeHomeURL),
+                    applicationSupportURL: configuration.applicationSupportURL
+                )
+            }
         )
     }
 
@@ -478,7 +489,8 @@ public actor ApplicationServices {
             !ProcessInfo.processInfo.isLowPowerModeEnabled
                 && ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
         },
-        stalledPullRetryDelays: [Duration]? = nil
+        stalledPullRetryDelays: [Duration]? = nil,
+        sessionContinuity: SessionContinuity? = nil
     ) {
         self.store = store
         self.configuration = configuration
@@ -499,6 +511,7 @@ public actor ApplicationServices {
         self.syncCursor = syncCursor
         self.receivePrefetchAllowed = receivePrefetchAllowed
         self.stalledPullRetryDelays = stalledPullRetryDelays ?? Self.defaultStalledPullRetryDelays
+        self.sessionContinuity = sessionContinuity
     }
 
     @discardableResult
@@ -1016,6 +1029,45 @@ public actor ApplicationServices {
             "Sync storage pass: removed=\(compaction.removedVersionCount, privacy: .public), bytes=\(compaction.reclaimedByteCount, privacy: .public), unresolved=\(compaction.unresolvedPublicationCount, privacy: .public), uncompressed=\(compaction.uncompressedConversationIDs.count, privacy: .public)"
         )
         return compaction
+    }
+
+    /// Exchanges recent original sessions with the other Macs. Returns `nil`
+    /// without a folder sync space or while a synchronization is running.
+    ///
+    /// The caller is responsible for the user's consent, because this adds
+    /// sessions from other Macs to Claude Code's own history.
+    public func continueSessions(immediately: Bool) async throws -> SessionContinuitySummary? {
+        guard let sessionContinuity, !syncInProgress else { return nil }
+        let syncLease = try SyncRunLease(
+            at: configuration.applicationSupportURL.appending(path: ".sync-run.lock")
+        )
+        syncInProgress = true
+        defer {
+            syncInProgress = false
+            withExtendedLifetime(syncLease) {}
+        }
+        let registrySnapshot = await deviceRegistry.prepareForSync()
+        guard registrySnapshot.readiness == .ready,
+              registrySnapshot.devices.contains(where: {
+                  $0.id == deviceRegistry.currentDeviceID && !$0.isRetired
+              }) else { return nil }
+        return try await sessionContinuity.run(devices: registrySnapshot.devices, immediately: immediately)
+    }
+
+    public func stopSharingSessions() async throws {
+        guard let sessionContinuity else { return }
+        guard !syncInProgress else {
+            throw ThreadlineError.unavailable("Threadline is finishing an update. Try again in a moment.")
+        }
+        let syncLease = try SyncRunLease(
+            at: configuration.applicationSupportURL.appending(path: ".sync-run.lock")
+        )
+        syncInProgress = true
+        defer {
+            syncInProgress = false
+            withExtendedLifetime(syncLease) {}
+        }
+        try await sessionContinuity.stopSharing()
     }
 
     public func syncStorageUsage() async throws -> SyncStorageUsage? {

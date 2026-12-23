@@ -101,6 +101,8 @@ menu-bar-only operation:
   pending work, including the follow-up scheduled during an automatic run.
 - Storage maintenance runs inside the automatic run after a successful sync, so
   it never overlaps imports or syncs. It requires explicit user consent.
+- The exchange of original sessions runs there too, before maintenance, with its
+  own explicit consent. Received sessions are applied before sharing local ones.
 - Automatic runs are visually silent: no import banner, sync spinner, progress
   stream, modal, or button dim/undim cycle. Publish one consolidated library
   update after ingestion and sync, while preserving the current selection.
@@ -114,8 +116,19 @@ validation for both unchanged libraries and a changing selected conversation.
 
 ## Synchronization and security
 
-- Provider histories are read-only. Never edit, move, delete, or synchronize
-  their original files.
+- Provider histories are read-only, with one opt-in exception: **Continue on
+  Another Mac**. It shares encrypted copies of recent Claude Code sessions and
+  adds the ones received. It may only create a session file, or append missing
+  lines to one that has been quiet for 10 minutes and is contained in the
+  received version. Never rewrite, move, or delete existing provider content.
+- When two Macs continue the same session, keep both versions: the local file
+  stays untouched and the other one becomes a separate session. Never bring back
+  a session the user removed from a Mac.
+- Validate every received location. Accept only a project folder and a session
+  identifier, never follow symlinks, and never create the provider's own folder.
+- Share original sessions as content-named blocks so growth uploads only the
+  tail. Write the index before removing blocks, touch only this device's
+  namespace, limit uploads per run, and drop sessions older than 30 days.
 - Never place the live SQLite database or readable transcripts in cloud
   storage. A folder sync space contains authenticated/versioned metadata,
   manifests, and coordination markers plus encrypted records and envelopes;

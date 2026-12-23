@@ -768,7 +768,7 @@ public actor FolderSyncTransport: SyncTransport {
         let devicesURL = rootURL.appendingPathComponent("devices", isDirectory: true)
         guard FileManager.default.fileExists(atPath: devicesURL.path) else { return usage }
         for deviceURL in try validatedDeviceDirectories(at: devicesURL) {
-            for folder in ["segments", "published"] {
+            for folder in ["segments", "published", FolderTranscriptMirror.directoryName] {
                 try Task.checkCancellation()
                 let url = deviceURL.appendingPathComponent(folder, isDirectory: true)
                 guard FileManager.default.fileExists(atPath: url.path) else { continue }
